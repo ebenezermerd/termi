@@ -2,9 +2,68 @@
 
 See everything running in your terminal as drawings, not text.
 
-termi finds your servers, builds, downloads and scripts, groups them by project, and gives each one a drawing that fits: dots that fill up for an install, layers for a build, a wave for a server. It runs in the terminal.
+![The termi screen with eight running jobs, each shown as a drawing made of dots](docs/screen.png)
 
-> termi is at an early stage. The design is in [docs/design.md](docs/design.md) and the first version is being built in the open.
+termi finds your servers, builds, downloads and scripts, groups them by project, and gives each one a drawing that fits. You do not type commands to find out what is going on. It works for anything you start, and for anything an AI tool starts for you.
+
+> termi is at an early stage. It runs on macOS and is built for Linux too. The plan is in [docs/design.md](docs/design.md).
+
+## Install
+
+You need [Rust](https://rustup.rs) 1.88 or newer.
+
+```bash
+cargo install --git https://github.com/ebenezermerd/termi
+```
+
+## Use
+
+Open the screen:
+
+```bash
+termi
+```
+
+Everything you have running is already there. To also see how far a job has got, start it with `termi run`:
+
+```bash
+termi run npm install
+```
+
+The command behaves as it always does. termi passes its output, your typing and its exit code through unchanged.
+
+| Key | What it does |
+|---|---|
+| Arrows, Enter or a click | Choose and open |
+| `/` | Find by name, port or project |
+| `v` | Change the drawing. termi remembers it for that kind of process |
+| `s` | Stop it. termi always asks first |
+| `o` | Open its folder |
+| `w` | Open its address in the browser |
+| `a` | Back to everything |
+| `q` | Quit |
+
+## What termi can see
+
+* **Started with `termi run`:** output, progress, questions, errors and how long it took.
+* **Already running:** CPU, memory, folder, ports, who started it and for how long.
+
+No program can read what another one printed earlier, so progress needs `termi run`. When a job gives no total, the drawing says so and does not guess.
+
+Nothing leaves your computer. Records of jobs hold their recent output, stay in `~/.local/state/termi`, can be read only by you, and are removed after a day, the next time you use `termi run`.
+
+## Settings
+
+`~/.config/termi/config.toml`, read again whenever it changes:
+
+```toml
+accent = "violet"      # violet, ember, amber, rose, ice or lime
+background = "black"   # black or paper
+dots = "braille"       # braille, or plain for older terminals
+movement = true        # false holds every drawing still
+```
+
+termi also respects `NO_COLOR`.
 
 ## Contributing
 
