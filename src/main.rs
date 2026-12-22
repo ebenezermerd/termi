@@ -1,10 +1,17 @@
 use std::{
+    collections::HashSet,
     io::{self, IsTerminal, Write},
     process::ExitCode,
     thread,
     time::Duration,
 };
-use termi::{app, job, procs::Scanner, run, view};
+use termi::{
+    app,
+    containers::Reader,
+    job,
+    procs::{self, Scanner},
+    run, view,
+};
 
 const HELP: &str = "\
 termi shows everything running in your terminal as drawings.
@@ -61,11 +68,16 @@ fn start(command: Vec<String>) -> ExitCode {
 
 fn list() {
     let mut scanner = Scanner::default();
+    let mut docker = Reader::default();
+    let nobody = HashSet::new();
     scanner.scan();
+    docker.read(&nobody);
     // CPU use is measured between two readings.
     thread::sleep(Duration::from_millis(300));
     let now = job::now();
-    for i in scanner.scan() {
+    let mut items = scanner.scan();
+    procs::add_containers(&mut items, docker.read(&nobody).unwrap_or_default(), now);
+    for i in items {
         let ports: Vec<String> = i.ports.iter().map(|p| format!(":{}", p.number)).collect();
         let line = format!(
             "{:<24} {:<9} {:<13} {:<22} {:<14} {:>6} {:>8}  {}",
