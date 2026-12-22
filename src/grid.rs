@@ -88,6 +88,15 @@ impl Grid {
         }
     }
 
+    /// A circle seen at a slant. `flat` is its height as a share of its width.
+    pub fn oval(&mut self, c: (f64, f64), r: f64, flat: f64, turn: f64, level: u8, gap: f64) {
+        let n = (TAU * r / gap).round().max(8.0) as usize;
+        for i in 0..n {
+            let a = turn + i as f64 / n as f64 * TAU;
+            self.put(c.0 + a.cos() * r / DX, c.1 + a.sin() * r * flat / DY, level);
+        }
+    }
+
     pub fn wipe(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
         for y in y0.max(0.0) as usize..self.h {
             for x in x0.max(0.0) as usize..self.w {

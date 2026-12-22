@@ -4,11 +4,13 @@ use crate::{
     config::{home, Config},
     containers::{Condition, OUT_OF_MEMORY},
     forms::{Facts, Form, Mood, Progress},
+    job::{self, Job},
     known::Kind,
     landed::Place,
     procs::Item,
+    signs::Metric,
 };
-use std::path::Path;
+use std::{cmp::Ordering, path::Path};
 
 /// Silence longer than this counts as quiet, unless the job is a server.
 const QUIET: u64 = 5 * 60;
@@ -77,7 +79,7 @@ pub fn state(i: &Item, now: u64) -> State {
     if j.question.is_some() {
         return State::Asks;
     }
-    if stays(i.kind) {
+    if stays(i.kind) || !j.signs.screen.is_empty() {
         State::Running
     } else if now.saturating_sub(j.last_output) > QUIET && i.cpu < 1.0 {
         State::Quiet
@@ -99,8 +101,49 @@ fn progress(i: &Item) -> Option<&Progress> {
     i.job.as_ref()?.progress.as_ref().filter(|_| !stays(i.kind))
 }
 
+/// A number worth following, once it has moved a few times.
+fn trend(j: &Job) -> Option<&Metric> {
+    j.signs.metric.as_ref().filter(|m| m.values.len() >= 4)
+}
+
+/// How many are waiting, unless it said so too long ago.
+fn waiting(j: &Job) -> Option<usize> {
+    let w = j.signs.waiting.as_ref()?;
+    (j.ended.is_none() && j.last_output.saturating_sub(w.at) < 120).then_some(w.count)
+}
+
 /// The drawings that make sense for an item. The first is the default.
 pub fn views(i: &Item) -> Vec<Form> {
+    use Form::*;
+    let job = i.job.as_ref();
+    let mut own = Vec::new();
+    if let Some(j) = job {
+        let s = &j.signs;
+        let told = [
+            (Screen, !s.screen.is_empty()),
+            (Columns, s.has_parts()),
+            (Ridges, trend(j).is_some()),
+            (Stars, s.report.is_some()),
+            (Queue, waiting(j).is_some()),
+            (Ripple, i.kind == Kind::Watcher),
+        ];
+        own.extend(told.into_iter().filter(|t| t.1).map(|t| t.0));
+    }
+    if i.kind == Kind::Tunnel {
+        own.push(Tunnel);
+    }
+    let usual = usual_views(i);
+    // Results only say everything once it is over.
+    if own == [Stars] && job.is_some_and(|j| j.ended.is_none()) {
+        own.insert(0, usual[0]);
+    }
+    let rest = usual.into_iter().filter(|v| !own.contains(v));
+    let mut all = own.clone();
+    all.extend(rest);
+    all
+}
+
+fn usual_views(i: &Item) -> Vec<Form> {
     use Form::*;
     let job = i.job.as_ref();
     match progress(i) {
@@ -138,7 +181,11 @@ pub fn form(i: &Item, config: &Config) -> Form {
 pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
     let st = state(i, now);
     let progress = progress(i).cloned();
+    let signs = i.job.as_ref().map(|j| &j.signs);
+    let metric = signs.and_then(|s| s.metric.as_ref());
+    let told = i.job.as_ref().and_then(number);
     let (big, big_note) = match &progress {
+        _ if told.is_some() => told.unwrap_or_default(),
         Some(Progress::Steps { now, total }) => (
             now.to_string(),
             format!("The current step, out of {total}."),
@@ -164,6 +211,47 @@ pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
         live: st.live(),
         failed: st == State::Failed,
         finished: st == State::Done,
+        parts: signs.map_or_else(Vec::new, |s| s.parts.iter().map(|p| p.1).collect()),
+        values: metric.map_or_else(Vec::new, |m| m.values.iter().copied().collect()),
+        value_name: metric.map_or_else(String::new, |m| m.name.replace('_', " ")),
+        results: signs
+            .and_then(|s| s.report.as_ref())
+            .map(|r| (r.total, r.bad, r.unit.clone())),
+        waiting: i.job.as_ref().and_then(waiting).unwrap_or(0),
+        bursts: signs.map_or_else(Vec::new, |s| {
+            let ms = job::now_ms();
+            let ago = |t: &u64| ms.saturating_sub(*t) as f64 / 1000.0;
+            s.woke.iter().map(ago).collect()
+        }),
+    }
+}
+
+/// The number that says most about a job, and what it means.
+fn number(j: &Job) -> Option<(String, String)> {
+    if let Some(m) = trend(j) {
+        let better = if m.falling_is_good() {
+            " Lower is better."
+        } else {
+            ""
+        };
+        return Some((
+            value(*m.values.back()?),
+            format!("The latest {}.{better}", m.name.replace('_', " ")),
+        ));
+    }
+    if let Some(r) = &j.signs.report {
+        let note = format!("To fix, out of {} {}s.", r.total, r.unit);
+        return Some((r.bad.to_string(), note));
+    }
+    waiting(j).map(|n| (n.to_string(), "Waiting now.".into()))
+}
+
+/// A measurement with as many places as it needs.
+fn value(v: f64) -> String {
+    match v.abs() {
+        a if a >= 100.0 => format!("{v:.0}"),
+        a if a >= 0.01 || a == 0.0 => format!("{v:.2}"),
+        _ => format!("{v:.4}"),
     }
 }
 
@@ -241,6 +329,19 @@ pub fn side(i: &Item, now: u64) -> String {
     if let Some(j) = job.filter(|j| j.ended.is_some()) {
         return format!("{} ago", short(now.saturating_sub(j.ended.unwrap_or(now))));
     }
+    if let Some(j) = job {
+        if j.signs.has_parts() {
+            return format!("{} parts", j.signs.parts.len());
+        }
+        if let Some(m) = trend(j) {
+            let last = m.values.back().copied().unwrap_or(0.0);
+            let name = m.name.split(['_', ' ', '/']).next_back();
+            return format!("{} {}", value(last), name.unwrap_or(""));
+        }
+        if let Some(n) = waiting(j) {
+            return format!("{n} waiting");
+        }
+    }
     match progress(i) {
         Some(Progress::Steps { now, total }) => format!("{now} of {total}"),
         Some(p) => format!("{}%", (p.share() * 100.0).floor()),
@@ -253,6 +354,9 @@ pub fn side(i: &Item, now: u64) -> String {
 
 /// The line above the drawing in the focus view.
 pub fn caption(i: &Item, form: Form) -> String {
+    if let Some(text) = i.job.as_ref().and_then(|j| told(j, form)) {
+        return text;
+    }
     match progress(i) {
         Some(Progress::Count { done, total, unit }) => {
             let unit = if unit.is_empty() { "done" } else { unit };
@@ -269,6 +373,45 @@ pub fn caption(i: &Item, form: Form) -> String {
         }
         None => format!("Using {:.1}% CPU", i.cpu),
     }
+}
+
+/// The caption for a drawing of something that the job said itself.
+fn told(j: &Job, form: Form) -> Option<String> {
+    let s = &j.signs;
+    Some(match form {
+        Form::Columns if s.has_parts() => {
+            let here = s.parts.iter().filter(|p| p.1 >= 1.0).count();
+            format!("{here} of {} parts done", s.parts.len())
+        }
+        Form::Ripple => match s.bursts {
+            0 => "Waiting for a change".into(),
+            1 => "Had work once so far".into(),
+            n => format!("Had work {n} times"),
+        },
+        Form::Ridges => {
+            let m = trend(j)?;
+            let (first, last) = (*m.values.front()?, *m.values.back()?);
+            let way = match last.total_cmp(&first) {
+                Ordering::Less => "down from",
+                Ordering::Greater => "up from",
+                Ordering::Equal => "the same as",
+            };
+            let name = m.name.replace('_', " ");
+            format!("{name} {}, {way} {}", value(last), value(first))
+        }
+        Form::Stars => {
+            let r = s.report.as_ref()?;
+            let plural = if r.total == 1 { "" } else { "s" };
+            let unit = &r.unit;
+            match r.bad {
+                0 => format!("{} {unit}{plural} checked, all good", r.total),
+                n => format!("{} {unit}{plural} checked, {n} to fix", r.total),
+            }
+        }
+        Form::Queue => format!("{} waiting", waiting(j)?),
+        Form::Screen => "Its own screen".into(),
+        _ => return None,
+    })
 }
 
 /// One or two plain sentences about what it is and how it is going.
@@ -331,6 +474,20 @@ pub fn say(i: &Item, now: u64) -> String {
             "{what} It has printed nothing for {}, and is barely using the computer.",
             long(now.saturating_sub(j.last_output))
         ),
+        State::Failed | State::Done if j.signs.report.is_some() => {
+            let r = j.signs.report.clone().unwrap_or_default();
+            let all = format!("It checked {} {}s in", r.total, r.unit);
+            let end = match (r.bad, j.exit) {
+                (0, Some(0)) => "All of them are good.".to_string(),
+                (0, code) => format!(
+                    "They are good, but it ended with error {}. Its last lines are under Log.",
+                    code.unwrap_or(1)
+                ),
+                (1, _) => "One needs fixing. Its last lines are under Log.".into(),
+                (n, _) => format!("{n} need fixing. The last lines are under Log."),
+            };
+            format!("{what} {all} {}. {end}", took(j.ended.unwrap_or(now)))
+        }
         State::Failed => format!(
             "{what} It stopped after {} with error {}. Its last lines are under Log.",
             took(j.ended.unwrap_or(now)),
@@ -449,7 +606,7 @@ pub fn details(i: &Item, now: u64) -> Vec<(&'static str, String)> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::job::Job;
+    use crate::signs::{Report, Waiting};
 
     pub fn item(job: Option<Job>) -> Item {
         Item {
@@ -497,6 +654,66 @@ pub mod tests {
         let i = item(Some(j));
         assert!(say(&i, 200).ends_with("It saved m.gguf, 4.2 GB, in ~/models."));
         assert!(details(&i, 200).contains(&("Saved in", "~/models".into())));
+    }
+
+    #[test]
+    fn what_a_job_says_picks_its_drawing() {
+        let first = |change: &dyn Fn(&mut Job)| {
+            let mut j = Job {
+                started: 100,
+                last_output: 150,
+                ..Job::default()
+            };
+            change(&mut j);
+            let mut i = item(Some(j));
+            i.kind = Kind::Script;
+            views(&i)[0]
+        };
+        assert_eq!(first(&|_| {}), Form::Loop);
+        assert_eq!(
+            first(&|j| j.signs.parts = vec![("a".into(), 0.1), ("b".into(), 0.4)]),
+            Form::Columns
+        );
+        let losses = |j: &mut Job| {
+            for v in ["0.9", "0.7", "0.5", "0.4"] {
+                j.signs.read(&format!("loss: {v}"), true);
+            }
+        };
+        assert_eq!(first(&losses), Form::Ridges);
+        let report = |j: &mut Job| {
+            j.signs.report = Some(Report {
+                total: 40,
+                bad: 2,
+                unit: "test".into(),
+            });
+        };
+        // Results that are still coming in do not replace the usual drawing.
+        assert_eq!(first(&report), Form::Loop);
+        let over = |j: &mut Job| {
+            report(j);
+            j.ended = Some(160);
+        };
+        assert_eq!(first(&over), Form::Stars);
+        let line = |at| move |j: &mut Job| j.signs.waiting = Some(Waiting { count: 3, at });
+        assert_eq!(first(&line(149)), Form::Queue);
+        assert_eq!(
+            first(&|j| {
+                j.last_output = 900;
+                line(149)(j);
+            }),
+            Form::Loop
+        );
+    }
+
+    #[test]
+    fn results_are_told_in_words() {
+        let mut j = job(100.0);
+        j.ended = Some(103);
+        j.exit = Some(1);
+        j.signs.read("144 passed; 4 failed", true);
+        let i = item(Some(j));
+        assert_eq!(caption(&i, Form::Stars), "148 tests checked, 4 to fix");
+        assert!(say(&i, 110).contains("4 need fixing"));
     }
 
     #[test]

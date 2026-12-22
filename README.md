@@ -54,6 +54,19 @@ The command behaves as it always does. termi passes its output, your typing and 
 
 Outside containers, no program can read what another one printed earlier, so progress needs `termi run`. When a job gives no total, the drawing says so and does not guess.
 
+### Drawings that follow what a job says
+
+With `termi run`, some jobs get a drawing of their own:
+
+* **Columns** for parts that move side by side, such as the layers of a Docker image.
+* **Ridges** for a number that should rise or fall, such as the loss of a model in training.
+* **Stars** for the results of tests and checks. Coloured stars need fixing.
+* **Queue** for a worker that says how many are waiting.
+* **Ripple** for a watcher. Each ring is one time it had work.
+* **Screen** for a program that fills its window, such as an editor. termi keeps a copy of that screen, readable only by you, until the program closes.
+
+Connections such as `ssh` are drawn as a **Tunnel**.
+
 When a command started with `termi run` asks something, you can answer it from termi. Answers are typed into the command for you. termi never takes passwords or codes: those stay in the command's own window.
 
 Nothing leaves your computer. Records of jobs hold their recent output, stay in `~/.local/state/termi`, can be read only by you, and are removed after a day, the next time you use `termi run`.

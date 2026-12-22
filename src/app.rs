@@ -842,12 +842,27 @@ impl App {
             }
             return self.log(f, r, i);
         }
+        if form == Form::Screen {
+            let rows = i.job.as_ref().map_or(&[][..], |j| &j.signs.screen);
+            let lines: Vec<Line> = rows
+                .iter()
+                .map(|l| Line::from(cut(l, r.width as usize)))
+                .collect();
+            f.render_widget(Paragraph::new(lines), r);
+            return "This is its real screen, from the top left.".into();
+        }
         let history: Vec<f32> = self
             .history
             .get(&i.key)
             .map(|h| h.iter().copied().collect())
             .unwrap_or_default();
-        let facts = view::facts(i, &history, now);
+        let mut facts = view::facts(i, &history, now);
+        if !self.config.movement {
+            // Each ring keeps its place instead of travelling.
+            for (n, age) in facts.bursts.iter_mut().rev().enumerate() {
+                *age = 2.0 + n as f64 * 2.0;
+            }
+        }
         let mut g = Grid::new(r.width as usize, r.height as usize);
         let broken = matches!(view::state(i, now), State::Failed | State::Restarts);
         let mut note = if broken && i.container.is_some() {
@@ -857,7 +872,9 @@ impl App {
         } else {
             forms::draw(form, &mut g, &facts, self.frame)
         };
-        if let Some(mut m) = view::mood(i, now) {
+        // The results are the news, so nothing is drawn over them.
+        let mood = view::mood(i, now).filter(|_| form != Form::Stars);
+        if let Some(mut m) = mood {
             if !self.config.movement {
                 if let forms::Mood::Done(_, age) = &mut m {
                     *age = 99.0;
