@@ -87,16 +87,30 @@ pub fn read_all() -> Vec<Job> {
         .collect()
 }
 
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    pid > 1 && unsafe { libc::kill(pid as i32, 0) } == 0
+}
+
 /// Removes records of jobs that ended more than a day ago.
 pub fn tidy() {
     for job in read_all() {
         let safe = !job.id.is_empty() && job.id.chars().all(|c| c.is_ascii_digit() || c == '-');
-        if safe
-            && job
-                .ended
-                .is_some_and(|t| now().saturating_sub(t) > KEEP_FOR)
-        {
+        let last = job.ended.unwrap_or(job.last_output);
+        // A record without an end belongs to a job still running, or to one cut short.
+        let over = job.ended.is_some() || !alive(job.watcher);
+        if safe && over && now().saturating_sub(last) > KEEP_FOR {
             let _ = fs::remove_file(job.path());
+        }
+    }
+    // Half written files, left behind when the power goes.
+    for file in fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let old = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > KEEP_FOR));
+        if old && file.path().extension().is_some_and(|x| x == "new") {
+            let _ = fs::remove_file(file.path());
         }
     }
 }

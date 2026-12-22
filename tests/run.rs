@@ -76,6 +76,39 @@ fn large_output_arrives_whole() {
 }
 
 #[test]
+fn a_slow_reader_still_gets_everything() {
+    let place = Place::new("slow");
+    let sizes = [40_000, 100_000, 140_000];
+    let readers: Vec<_> = sizes
+        .iter()
+        .map(|n| {
+            let mut c = place.command(&["head", "-c", &n.to_string(), "/dev/zero"]);
+            c.stdout(Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    for (child, n) in readers.into_iter().zip(sizes) {
+        assert_eq!(child.wait_with_output().unwrap().stdout.len(), n);
+    }
+}
+
+#[test]
+fn old_records_are_removed_even_when_a_job_was_cut_short() {
+    let place = Place::new("tidy");
+    let dir = place.0.join("termi/jobs");
+    fs::create_dir_all(&dir).unwrap();
+    let old = Job {
+        id: "1-1".into(),
+        watcher: 0,
+        last_output: 1,
+        ..Job::default()
+    };
+    fs::write(dir.join("1-1.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+    place.run("true");
+    assert!(!dir.join("1-1.json").exists());
+}
+
+#[test]
 fn input_reaches_the_command() {
     let place = Place::new("input");
     let mut c = place.command(&["cat"]);
