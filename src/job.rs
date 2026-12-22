@@ -28,6 +28,10 @@ pub struct Job {
     pub ended: Option<u64>,
     pub exit: Option<i32>,
     pub progress: Option<Progress>,
+    /// When progress was first seen and how far it was. A resumed download starts partway.
+    pub first: Option<(u64, f64)>,
+    /// Who started it, in words.
+    pub by: String,
     pub lines: usize,
     pub tail: Vec<String>,
     pub question: Option<String>,

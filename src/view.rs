@@ -152,10 +152,11 @@ pub fn mood(i: &Item, now: u64) -> Option<Mood> {
 fn left(i: &Item, now: u64) -> Option<u64> {
     let j = i.job.as_ref()?;
     let p = j.progress.as_ref()?;
-    let (q, spent) = (p.share(), now.saturating_sub(j.started));
+    let (since, had) = j.first?;
+    let (q, spent) = (p.share(), now.saturating_sub(since));
     let steps = matches!(p, Progress::Steps { .. });
-    (j.ended.is_none() && !steps && spent >= 5 && q > 0.02 && q < 1.0)
-        .then(|| (spent as f64 * (1.0 - q) / q) as u64)
+    (j.ended.is_none() && !steps && spent >= 5 && q - had > 0.01 && q < 1.0)
+        .then(|| (spent as f64 * (1.0 - q) / (q - had)) as u64)
         .filter(|s| *s < 100 * 3600)
 }
 
@@ -348,6 +349,7 @@ pub mod tests {
     fn job(done: f64) -> Job {
         Job {
             started: 100,
+            first: Some((100, 0.0)),
             last_output: 150,
             progress: Some(Progress::Count {
                 done,
@@ -387,6 +389,12 @@ pub mod tests {
         assert_eq!(left(&item(Some(job(50.0))), 160), Some(60));
         assert_eq!(left(&item(Some(job(1.0))), 160), None);
         assert_eq!(left(&item(None), 160), None);
+        // Half was there already, so only the second half counts.
+        let resumed = Job {
+            first: Some((100, 0.5)),
+            ..job(75.0)
+        };
+        assert_eq!(left(&item(Some(resumed)), 160), Some(60));
     }
 
     #[test]

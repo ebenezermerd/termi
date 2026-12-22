@@ -105,7 +105,16 @@ fn role(p: &Raw) -> Role {
     ];
     // Python on a Mac runs from inside an app bundle of its own.
     let bundled = exe.contains(".app/Contents/") && !exe.contains("Python.app");
-    if bundled || system.iter().any(|s| exe.starts_with(s)) || p.command.is_empty() {
+    // Apple keeps Git, Python and the build tools in folders like these.
+    let tool = [
+        "/Contents/Developer/",
+        "/Library/Developer/CommandLineTools/",
+        "/Library/Frameworks/Python.framework/",
+    ]
+    .iter()
+    .any(|s| exe.contains(s));
+    let hidden = !tool && (bundled || system.iter().any(|s| exe.starts_with(s)));
+    if hidden || p.command.is_empty() {
         return Role::App;
     }
     Role::Normal
@@ -265,7 +274,11 @@ fn ended(j: &Job, now: u64) -> Option<Item> {
         kind,
         project: None,
         folder: Some(j.folder.clone()),
-        by: "termi run".into(),
+        by: if j.by.is_empty() {
+            "Not known".into()
+        } else {
+            j.by.clone()
+        },
         ports: BTreeSet::new(),
         cpu: 0.0,
         memory: 0,
@@ -304,6 +317,8 @@ fn started_by(p: &Raw, by_pid: &HashMap<u32, &Raw>, roles: &HashMap<u32, Role>) 
                 let name = known::program(&parent.command);
                 if SHELLS.contains(&name.as_str()) {
                     shell = Some(format!("You, in {name}"));
+                } else if name.starts_with("tmux") {
+                    shell = Some("tmux".into());
                 }
             }
             Role::App if shell.is_none() => {
@@ -316,6 +331,18 @@ fn started_by(p: &Raw, by_pid: &HashMap<u32, &Raw>, roles: &HashMap<u32, Role>) 
         at = parent;
     }
     shell.unwrap_or_else(|| "Not known".into())
+}
+
+/// Names whoever started this copy of termi, such as "Claude Code".
+pub fn who_started_this() -> String {
+    let mut scanner = Scanner::default();
+    scanner.refresh();
+    let raw = scanner.raw();
+    let by_pid: HashMap<u32, &Raw> = raw.iter().map(|p| (p.pid, p)).collect();
+    let roles = raw.iter().map(|p| (p.pid, role(p))).collect();
+    by_pid
+        .get(&std::process::id())
+        .map_or_else(String::new, |p| started_by(p, &by_pid, &roles))
 }
 
 /// Reads the process table. Keep one of these, because CPU use needs two readings.
@@ -341,7 +368,7 @@ impl Default for Scanner {
 }
 
 impl Scanner {
-    pub fn scan(&mut self) -> Vec<Item> {
+    fn refresh(&mut self) {
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -354,13 +381,31 @@ impl Scanner {
                 .with_cwd(UpdateKind::OnlyIfNotSet)
                 .without_tasks(),
         );
+    }
+
+    pub fn scan(&mut self) -> Vec<Item> {
+        self.refresh();
         // Ports change rarely and cost more to read.
         if self.round.is_multiple_of(3) {
             self.read_ports();
         }
         self.round = self.round.wrapping_add(1);
-        let raw: Vec<Raw> = self
-            .system
+        let raw = self.raw();
+        let mut items = fold(&raw, &job::read_all(), job::now());
+        for i in &mut items {
+            if let Some(folder) = &i.folder {
+                i.project = self
+                    .projects
+                    .entry(folder.clone())
+                    .or_insert_with(|| project(folder))
+                    .clone();
+            }
+        }
+        items
+    }
+
+    fn raw(&self) -> Vec<Raw> {
+        self.system
             .processes()
             .values()
             .filter(|p| p.user_id().is_some_and(|u| **u == self.uid))
@@ -384,18 +429,7 @@ impl Scanner {
                     .cloned()
                     .unwrap_or_default(),
             })
-            .collect();
-        let mut items = fold(&raw, &job::read_all(), job::now());
-        for i in &mut items {
-            if let Some(folder) = &i.folder {
-                i.project = self
-                    .projects
-                    .entry(folder.clone())
-                    .or_insert_with(|| project(folder))
-                    .clone();
-            }
-        }
-        items
+            .collect()
     }
 
     fn read_ports(&mut self) {
@@ -527,6 +561,18 @@ mod tests {
         ];
         let items = fold(&all, &[], 1000);
         assert_eq!(names(&items), [("worker", 1)]);
+    }
+
+    #[test]
+    fn developer_tools_in_system_folders_are_shown() {
+        for exe in [
+            "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
+        ] {
+            let mut p = raw(5, 1, "tool x");
+            p.exe = Some(exe.into());
+            assert_eq!(role(&p), Role::Normal, "{exe}");
+        }
     }
 
     #[test]

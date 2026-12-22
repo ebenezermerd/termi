@@ -2,6 +2,7 @@
 
 use crate::{
     job::{self, Job, TAIL},
+    procs,
     progress::{self, Lines, Output},
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -17,6 +18,7 @@ use std::{
 enum Event {
     Output(usize, Vec<u8>),
     Answered,
+    By(String),
     Exit(i32),
 }
 
@@ -64,7 +66,13 @@ impl Recorder {
 
     fn progress(&mut self, text: &str) {
         if let Some(p) = progress::read(text) {
-            self.job.progress = Some(progress::merge(self.job.progress.take(), p));
+            let p = progress::merge(self.job.progress.take(), p);
+            let share = p.share();
+            // Going backwards means that a new part began.
+            if self.job.first.is_none_or(|(_, q)| share < q) {
+                self.job.first = Some((job::now(), share));
+            }
+            self.job.progress = Some(p);
         }
     }
 
@@ -160,6 +168,8 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
         heard: Instant::now(),
     };
     let (tx, rx) = channel();
+    let by = tx.clone();
+    thread::spawn(move || by.send(Event::By(procs::who_started_this())));
     let raw = if interactive {
         in_terminal(&mut rec.job, tx)?
     } else {
@@ -181,6 +191,10 @@ fn watch(rec: &mut Recorder, rx: &Receiver<Event>) -> i32 {
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(Event::Output(stream, data)) => rec.output(stream, &data),
             Ok(Event::Answered) => rec.answered(),
+            Ok(Event::By(name)) => {
+                rec.job.by = name;
+                rec.dirty = true;
+            }
             Ok(Event::Exit(c)) => code = Some(c),
             Err(RecvTimeoutError::Timeout) if code.is_none() => {}
             Err(_) => return code.unwrap_or(1),
@@ -206,6 +220,14 @@ fn in_terminal(job: &mut Job, tx: Sender<Event>) -> Result<Option<RawMode>, Stri
         }
     };
     let name = job.command[0].clone();
+    // Listen before starting, so that an early stop still reaches the command.
+    let mut signals = Signals::new([
+        signal::SIGWINCH,
+        signal::SIGTERM,
+        signal::SIGHUP,
+        signal::SIGINT,
+    ])
+    .map_err(|e| start_error(&name, e))?;
     let pty = native_pty_system()
         .openpty(size())
         .map_err(|e| start_error(&name, e))?;
@@ -229,13 +251,6 @@ fn in_terminal(job: &mut Job, tx: Sender<Event>) -> Result<Option<RawMode>, Stri
         .map_err(|e| start_error(&name, e))?;
     let raw = RawMode::new().map_err(|e| start_error(&name, e))?;
 
-    let mut signals = Signals::new([
-        signal::SIGWINCH,
-        signal::SIGTERM,
-        signal::SIGHUP,
-        signal::SIGINT,
-    ])
-    .map_err(|e| start_error(&name, e))?;
     let master = pty.master;
     thread::spawn(move || {
         for s in signals.forever() {
@@ -280,6 +295,9 @@ fn in_terminal(job: &mut Job, tx: Sender<Event>) -> Result<Option<RawMode>, Stri
 fn in_pipes(job: &mut Job, tx: Sender<Event>) -> Result<(), String> {
     use std::os::unix::process::ExitStatusExt;
     let name = job.command[0].clone();
+    // Listen before starting, so that an early stop still reaches the command.
+    let mut signals = Signals::new([signal::SIGTERM, signal::SIGHUP, signal::SIGINT])
+        .map_err(|e| start_error(&name, e))?;
     let mut child = Command::new(&name)
         .args(&job.command[1..])
         .stdout(Stdio::piped())
@@ -288,8 +306,6 @@ fn in_pipes(job: &mut Job, tx: Sender<Event>) -> Result<(), String> {
         .map_err(|e| start_error(&name, e))?;
     job.pid = child.id();
     let pid = job.pid as i32;
-    let mut signals = Signals::new([signal::SIGTERM, signal::SIGHUP, signal::SIGINT])
-        .map_err(|e| start_error(&name, e))?;
     thread::spawn(move || {
         for s in signals.forever() {
             // Ctrl+C already reaches the command through the terminal.

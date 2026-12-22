@@ -101,7 +101,17 @@ fn a_command_that_leaves_a_helper_behind_does_not_hang() {
 fn stopping_termi_run_stops_the_command() {
     let place = Place::new("stop");
     let mut child = place.command(&["sleep", "20"]).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    let saved = place.0.join("termi/jobs");
+    let is_saved = || {
+        let mut files = fs::read_dir(&saved).into_iter().flatten().flatten();
+        files.any(|f| f.path().extension().is_some_and(|x| x == "json"))
+    };
+    for _ in 0..200 {
+        if is_saved() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     assert_eq!(child.wait().unwrap().code(), Some(143));
     assert_eq!(place.job().exit, Some(143));
