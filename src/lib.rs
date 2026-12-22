@@ -12,5 +12,6 @@ pub mod procs;
 pub mod progress;
 pub mod question;
 pub mod run;
+pub mod signs;
 pub mod theme;
 pub mod view;

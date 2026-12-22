@@ -50,6 +50,8 @@ Drawings are made of braille dots, two wide and four high in each character cell
 
 The accent means one of three things: it is happening now, it failed, or it needs you. It is violet unless changed. States are also shown by shape and word, never by colour alone.
 
+A job can earn a special drawing through what it prints: parts that move together, a measurement that repeats, a count of results, or a number that is waiting. The words must match a known shape, and a waiting count is dropped when it gets old. When a drawing has to squeeze many results into one star, a single bad one is still marked.
+
 ## Answering a question
 
 `termi run` keeps a copy of the command's screen in memory, and reads the question and its choices from it. An answer reaches it through a socket in the jobs folder, which only the user can open.

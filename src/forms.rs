@@ -18,6 +18,13 @@ pub enum Form {
     Wave,
     Pulse,
     Tape,
+    Columns,
+    Ripple,
+    Ridges,
+    Stars,
+    Tunnel,
+    Queue,
+    Screen,
     Number,
     Log,
 }
@@ -34,6 +41,13 @@ impl Form {
             Form::Wave => "Wave",
             Form::Pulse => "Pulse",
             Form::Tape => "Tape",
+            Form::Columns => "Columns",
+            Form::Ripple => "Ripple",
+            Form::Ridges => "Ridges",
+            Form::Stars => "Stars",
+            Form::Tunnel => "Tunnel",
+            Form::Queue => "Queue",
+            Form::Screen => "Screen",
             Form::Number => "Number",
             Form::Log => "Log",
         }
@@ -50,6 +64,13 @@ impl Form {
             Form::Wave => "how busy, over time",
             Form::Pulse => "a spike when it works",
             Form::Tape => "a face, and how busy",
+            Form::Columns => "one for each part",
+            Form::Ripple => "a ring for each rebuild",
+            Form::Ridges => "its number, over time",
+            Form::Stars => "one for each result",
+            Form::Tunnel => "moves while it runs",
+            Form::Queue => "who is waiting",
+            Form::Screen => "what its window shows",
             Form::Number => "readable from afar",
             Form::Log => "the latest output",
         }
@@ -98,6 +119,16 @@ pub struct Facts {
     pub live: bool,
     pub failed: bool,
     pub finished: bool,
+    /// Pieces that move side by side, from 0 to 1.
+    pub parts: Vec<f64>,
+    /// A number it reports, oldest first.
+    pub values: Vec<f64>,
+    pub value_name: String,
+    /// Results in all, those that are bad, and what one is called.
+    pub results: Option<(usize, usize, String)>,
+    pub waiting: usize,
+    /// Seconds since each of its latest bursts of work.
+    pub bursts: Vec<f64>,
 }
 
 impl Facts {
@@ -131,8 +162,14 @@ pub fn draw(form: Form, g: &mut Grid, x: &Facts, f: f64) -> String {
         Form::Wave => wave(g, x),
         Form::Pulse => pulse(g, x, f),
         Form::Tape => tape(g, x, f),
+        Form::Columns => columns(g, x, f),
+        Form::Ripple => ripple(g, x),
+        Form::Ridges => ridges(g, x),
+        Form::Stars => stars(g, x),
+        Form::Tunnel => tunnel(g, x, f),
+        Form::Queue => queue(g, x, f),
         Form::Number => number(g, x),
-        Form::Log => String::new(),
+        Form::Log | Form::Screen => String::new(),
     }
 }
 
@@ -636,6 +673,315 @@ fn number(g: &mut Grid, x: &Facts) -> String {
     x.big_note.clone()
 }
 
+fn columns(g: &mut Grid, x: &Facts, f: f64) -> String {
+    let s = if g.h > 70 { 3 } else { 2 };
+    let (b, gap) = (s - 1, s * 2);
+    let mut parts = x.parts.clone();
+    if parts.is_empty() {
+        return endless(g, x, f);
+    }
+    let room = ((g.w + gap) / (s + gap)).max(1);
+    let crowded = parts.len() > room;
+    if crowded {
+        parts.sort_by(f64::total_cmp);
+        parts.truncate(room);
+    }
+    let n = parts.len();
+    let w = ((g.w.saturating_sub((n - 1) * gap)) / n / s).clamp(1, 12);
+    let left = g.w.saturating_sub(n * w * s + (n - 1) * gap) / 2;
+    let rows = g.h / s;
+    for (c, q) in parts.iter().enumerate() {
+        let x0 = left + c * (w * s + gap);
+        let lit = (q * rows as f64).round() as usize;
+        let cell = |g: &mut Grid, i: usize, j: usize, level| {
+            let y = g.fh() - (j * s + b) as f64;
+            g.block((x0 + i * s) as f64, y, b, b, level);
+        };
+        for j in 0..rows {
+            for i in 0..w {
+                if j < lit {
+                    let level = if *q < 1.0 && j + 1 == lit {
+                        ACCENT
+                    } else if noise((i + j * 9) as f64, c as f64) < 0.12 {
+                        SOFT
+                    } else {
+                        DOT
+                    };
+                    cell(g, i, j, level);
+                } else if j % 2 == 0 {
+                    cell(g, i, j, FAINT);
+                }
+            }
+        }
+        if x.live && *q < 1.0 {
+            for k in 0..w.saturating_sub(1).max(2) {
+                let (k, c) = (k as f64, c as f64);
+                let u = (f * 0.035 * (1.0 + noise(k, c)) + noise(k, c + 9.0)) % 1.0;
+                let top = (rows - 1) as f64;
+                let j = (top - u * (top - lit as f64)).max(0.0).round() as usize;
+                let i = (noise(k + (f * 0.03).floor(), c + 3.0) * w as f64) as usize;
+                cell(g, i, j, ACCENT);
+            }
+        }
+    }
+    if crowded {
+        format!("One column is one part. These {n} are the furthest behind.")
+    } else {
+        "One column is one part. Each fills on its own.".into()
+    }
+}
+
+fn ripple(g: &mut Grid, x: &Facts) -> String {
+    const FLAT: f64 = 0.56;
+    /// Seconds for a ring to reach the edge.
+    const REACH: f64 = 5.0;
+    let edge = (g.fw() * 2.25 - 3.0).min(g.fh() * 2.5 / FLAT - 3.0);
+    let (cx, cy) = (g.fw() / 2.0, g.fh() / 2.0);
+    let step = match edge {
+        r if r > 200.0 => 22.0,
+        r if r > 110.0 => 19.0,
+        _ => 17.0,
+    };
+    let mut r = step;
+    while r < edge {
+        // The nearest wave that has already passed here.
+        let behind = x
+            .bursts
+            .iter()
+            .map(|age| age * edge / REACH - r)
+            .filter(|d| *d >= 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let level = if behind < step {
+            ACCENT
+        } else if behind < edge * 0.38 {
+            DOT
+        } else if behind < edge * 0.72 {
+            SOFT
+        } else {
+            FAINT
+        };
+        let lift = if behind < step * 3.0 {
+            (1.0 - behind / (step * 3.0)) * if edge > 200.0 { 4.0 } else { 2.0 }
+        } else {
+            0.0
+        };
+        let gap = match level {
+            FAINT => 16.0,
+            SOFT => 10.0,
+            _ => 6.5,
+        };
+        g.oval((cx, cy - lift), r, FLAT, r, level, gap);
+        r += step;
+    }
+    let fresh = x.bursts.iter().any(|a| *a < REACH);
+    g.block(cx, cy, 2, 1, if fresh { ACCENT } else { DOT });
+    "One ring is one time it had work. Still water means it is waiting.".into()
+}
+
+fn ridges(g: &mut Grid, x: &Facts) -> String {
+    let n = x.values.len();
+    if n < 2 {
+        return wave(g, x);
+    }
+    let most = match g.h {
+        h if h > 70 => 9,
+        h if h > 40 => 6,
+        _ => 4,
+    };
+    let per = n.div_ceil(most).max(10).min(n);
+    let rows: Vec<&[f64]> = x.values.rchunks(per).collect();
+    let low = x.values.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = x.values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = if high > low { high - low } else { 1.0 };
+    let depth = rows.len() as f64;
+    let tall = g.fh() * if rows.len() == 1 { 0.8 } else { 0.62 };
+    let gap = (g.fh() - tall - 2.0) / depth;
+    // Ridges in front hide what is behind them.
+    let mut hidden = vec![f64::INFINITY; g.w];
+    for (k, row) in rows.iter().enumerate() {
+        let back = k as f64 / depth;
+        let base = g.fh() - 1.0 - k as f64 * gap;
+        let level = match back {
+            _ if k == 0 => ACCENT,
+            b if b < 0.5 => DOT,
+            b if b < 0.8 => SOFT,
+            _ => FAINT,
+        };
+        // The newest ridge grows from the left until it is full.
+        let wide = (g.w as f64 * row.len() as f64 / per as f64).ceil() as usize;
+        let mut last: Option<f64> = None;
+        for (px, front) in hidden.iter_mut().enumerate().take(wide) {
+            let at = px as f64 / g.w as f64 * per as f64 - 0.5;
+            let i = (at.max(0.0) as usize).min(row.len() - 1);
+            let next = row[(i + 1).min(row.len() - 1)];
+            let v = row[i] + (next - row[i]) * (at - i as f64).clamp(0.0, 1.0);
+            let y = base - (v - low) / span * tall;
+            if y >= *front - 0.6 {
+                last = None;
+                continue;
+            }
+            match last {
+                Some(p) => g.line((px as f64 - 1.0, p), (px as f64, y), level, 1),
+                None => g.put(px as f64, y, level),
+            }
+            *front = y;
+            last = Some(y);
+        }
+    }
+    let name = &x.value_name;
+    if rows.len() == 1 {
+        format!("The line is {name}, from its first value to now.")
+    } else {
+        format!("One ridge is {per} values of {name}, newest in front.")
+    }
+}
+
+fn stars(g: &mut Grid, x: &Facts) -> String {
+    let Some((total, bad, unit)) = x.results.clone() else {
+        return wave(g, x);
+    };
+    let (cx, cy) = (g.fw() / 2.0, g.fh() / 2.0);
+    let (rx, ry) = (cx - 1.0, cy - 1.0);
+    let k = match g.h {
+        h if h > 70 => 4,
+        h if h > 50 => 3,
+        h if h >= 28 => 2,
+        _ => 1,
+    };
+    let big = g.h > 70;
+    let per = round_up(total as f64 / (rx * ry * 0.35).max(1.0));
+    let n = (total as f64 / per).ceil() as usize;
+    // A single bad result must never be rounded away.
+    let marked = ((bad as f64 / per).ceil() as usize).min(n);
+    for q in [0.5, 0.75, 1.0] {
+        let m = (TAU * rx * q / 2.4).round().max(8.0) as usize;
+        for i in 0..m {
+            let a = i as f64 / m as f64 * TAU;
+            g.put(cx + a.cos() * rx * q, cy + a.sin() * ry * q, FAINT);
+        }
+    }
+    let every = n.checked_div(marked).unwrap_or(0);
+    for i in 0..n {
+        let z = i as f64;
+        let a = z * GOLDEN;
+        let r = 0.36 + 0.62 * ((z + 0.5) / n as f64).sqrt() + (noise(z, 3.0) - 0.5) * 0.05;
+        let (px, py) = (cx + a.cos() * rx * r, cy + a.sin() * ry * r);
+        if every > 0 && i % every == every / 2 && i / every < marked {
+            let from = (cx + a.cos() * rx * 0.3, cy + a.sin() * ry * 0.3);
+            g.line(from, (px, py), ACCENT, if big { 3 } else { 2 });
+            let e = if big { 2 } else { 1 };
+            for u in -e..=e {
+                g.put(px + f64::from(u), py, ACCENT);
+                g.put(px, py + f64::from(u), ACCENT);
+            }
+        } else {
+            g.put(px, py, if noise(z, 5.0) < 0.4 { SOFT } else { DOT });
+        }
+    }
+    let text = bad.to_string();
+    let (w, h) = (digits_width(&text, k) as f64, (7 * k) as f64);
+    g.wipe(
+        cx - w / 2.0 - 2.0,
+        cy - h / 2.0 - 2.0,
+        cx + w / 2.0 + 2.0,
+        cy + h / 2.0 + 1.0,
+    );
+    let at = ((cx - w / 2.0).round(), (cy - h / 2.0).round());
+    g.digits(&text, at.0, at.1, k, DOT);
+    let one = if per > 1.0 {
+        format!("{per} {unit}s")
+    } else {
+        format!("one {unit}")
+    };
+    match bad {
+        0 => format!("One star is {one}. All of them are good."),
+        _ => format!("One star is {one}. Coloured stars need fixing."),
+    }
+}
+
+fn tunnel(g: &mut Grid, x: &Facts, f: f64) -> String {
+    const FLAT: f64 = 0.62;
+    let (cx, cy) = (g.fw() / 2.0, g.fh() / 2.0);
+    let far = (g.fw() * 2.25).max(g.fh() * 2.5) * FLAT;
+    let on = if x.live { (f * 0.07) % 1.0 } else { 0.3 };
+    for k in 0..12 {
+        let z = 0.5 * 1.3f64.powf(f64::from(k) - on);
+        let r = far / z;
+        let level = if z < 1.25 {
+            DOT
+        } else if z < 3.0 {
+            SOFT
+        } else {
+            FAINT
+        };
+        let gap = match level {
+            DOT => 8.0,
+            SOFT => 9.0,
+            _ => 11.0,
+        };
+        let c = (
+            cx + (f * 0.018).sin() * z * g.fw() * 0.035,
+            cy + (f * 0.014).cos() * z * g.fh() * 0.02,
+        );
+        if r > 5.0 {
+            g.oval(c, r, FLAT, 0.0, level, gap);
+        }
+    }
+    let busy = (0..3).any(|s| x.at(s).is_some_and(|v| v > 0.02));
+    if x.live && busy {
+        for i in 0..9 {
+            let out = i % 2 == 1;
+            let u = (f * 0.03 + f64::from(i) / 9.0) % 1.0;
+            let z = 0.5 * 8f64.powf(if out { u } else { 1.0 - u });
+            let a = noise(f64::from(i), 4.0) * TAU;
+            for q in 0..3 {
+                let trail = f64::from(q) * if out { -0.07 } else { 0.07 };
+                let r = far / (z + trail).max(0.4);
+                g.put(cx + a.cos() * r / DX, cy + a.sin() * r * FLAT / DY, ACCENT);
+            }
+        }
+    }
+    "It moves while it runs. Colour means it is busy now.".into()
+}
+
+fn queue(g: &mut Grid, x: &Facts, f: f64) -> String {
+    let wide = (g.fw() * 0.6).floor();
+    let s = ((wide * g.fh() / 44.0).sqrt().floor() as usize).max(3);
+    let b = s - ((s as f64 * 0.25).round() as usize).max(1);
+    let (cols, rows) = (wide as usize / s, ((g.h + 1) / s).max(1));
+    let room = (cols * rows).max(1);
+    let per = round_up(x.waiting as f64 / room as f64);
+    let n = (x.waiting as f64 / per).ceil() as usize;
+    let y0 = (g.h.saturating_sub(rows * s) / 2) as f64;
+    for i in 0..n {
+        // The line folds back and forth, with its head next to the worker.
+        let (col, down) = (i / rows, i % rows);
+        let down = if col % 2 == 1 { rows - 1 - down } else { down };
+        let px = wide - ((col + 1) * s) as f64;
+        if px >= 0.0 {
+            let level = if i == 0 { ACCENT } else { DOT };
+            g.block(px, y0 + (down * s) as f64, b, b, level);
+        }
+    }
+    let (cx, cy) = (g.fw() * 0.8, g.fh() / 2.0);
+    let r = (g.fw() * 0.17 * DX).min(g.fh() * 2.2);
+    g.arc(cx, cy, r, SOFT, 7.0);
+    g.arc(cx, cy, r * 0.72, FAINT, 9.0);
+    if x.live {
+        for i in 0..9 {
+            let a = f * 0.16 - f64::from(i) * 0.13;
+            g.put(cx + a.cos() * r / DX, cy + a.sin() * r / DY, ACCENT);
+        }
+    }
+    let half = b as f64 / 2.0;
+    g.block(cx - half, cy - half, b, b, DOT);
+    if per > 1.0 {
+        format!("One square is {per} waiting. The ring is the worker.")
+    } else {
+        "One square is one waiting. The ring is the worker.".into()
+    }
+}
+
 /// Something that happened to a process, drawn over whatever form it uses.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Mood {
@@ -818,7 +1164,7 @@ pub fn apply(mood: &Mood, g: &mut Grid, f: f64) {
 mod tests {
     use super::*;
 
-    const ALL: [Form; 10] = [
+    const ALL: [Form; 16] = [
         Form::Fill,
         Form::Spiral,
         Form::Ring,
@@ -828,6 +1174,12 @@ mod tests {
         Form::Wave,
         Form::Pulse,
         Form::Tape,
+        Form::Columns,
+        Form::Ripple,
+        Form::Ridges,
+        Form::Stars,
+        Form::Tunnel,
+        Form::Queue,
         Form::Number,
     ];
 
@@ -885,6 +1237,11 @@ mod tests {
                             left: Some("2:03".into()),
                             live: true,
                             measure: "CPU use",
+                            parts: vec![1.0, 0.2, 0.6],
+                            values: (1..90).map(|i| 1.0 / f64::from(i)).collect(),
+                            results: Some((9000, 3, "test".into())),
+                            waiting: 34,
+                            bursts: vec![1.0, 9.0],
                             ..Facts::default()
                         };
                         let mut g = Grid::new(cols, rows);
@@ -911,6 +1268,34 @@ mod tests {
         for form in [Form::Fill, Form::Spiral, Form::Capsule, Form::Layers] {
             let note = draw(form, &mut Grid::new(27, 9), &x, 0.0);
             assert!(note.contains("no total"), "{form:?}: {note}");
+        }
+    }
+
+    #[test]
+    fn one_bad_result_among_thousands_is_still_marked() {
+        let accents = |bad| {
+            let mut g = Grid::new(27, 9);
+            let x = Facts {
+                results: Some((90_000, bad, "test".into())),
+                ..Facts::default()
+            };
+            draw(Form::Stars, &mut g, &x, 0.0);
+            (0..g.h)
+                .flat_map(|y| (0..g.w).map(move |x| (x, y)))
+                .filter(|&(x, y)| g.get(x, y) == ACCENT)
+                .count()
+        };
+        assert_eq!(accents(0), 0);
+        assert!(accents(1) > 0);
+        assert!(accents(9000) > accents(1));
+    }
+
+    #[test]
+    fn new_drawings_fall_back_when_there_is_nothing_to_draw() {
+        for form in [Form::Columns, Form::Ridges, Form::Stars] {
+            let mut g = Grid::new(27, 9);
+            draw(form, &mut g, &Facts::default(), 0.0);
+            assert!(lit(&g) > 4, "{form:?}");
         }
     }
 

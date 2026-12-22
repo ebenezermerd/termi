@@ -2,7 +2,7 @@
 
 use crate::{
     job::{self, Job, TAIL},
-    known,
+    known::{self, Kind},
     landed::{self, Trail},
     procs,
     progress::{self, Lines, Output},
@@ -90,6 +90,19 @@ fn guarded<T>(act: impl FnOnce() -> T) -> Option<T> {
     result
 }
 
+/// Output after this much silence is a new burst of work.
+const SILENCE: Duration = Duration::from_secs(2);
+
+fn enters_full_screen(data: &[u8]) -> bool {
+    data.windows(8).any(|w| w == b"\x1b[?1049h")
+}
+
+/// Test tools wipe the window before they run everything again.
+fn clears_screen(data: &[u8]) -> bool {
+    data.windows(4).any(|w| w == b"\x1b[2J" || w == b"\x1b[3J")
+        || data.windows(2).any(|w| w == b"\x1bc")
+}
+
 struct Recorder {
     job: Job,
     lines: [Lines; 2],
@@ -101,6 +114,13 @@ struct Recorder {
     answered: bool,
     sending: Option<Sending>,
     trail: Option<Trail>,
+    /// Whether it runs until stopped and starts over when files change.
+    watches: bool,
+    /// Whether it has printed anything yet.
+    spoke: bool,
+    /// Whether the latest output was drawn by a program that fills the window. Its text is a
+    /// document or a page, so it says nothing about the job.
+    filled: bool,
     /// When the places on the trail were last checked.
     checked: Instant,
     dirty: bool,
@@ -110,7 +130,16 @@ struct Recorder {
 
 impl Recorder {
     fn output(&mut self, stream: usize, data: &[u8]) {
+        if self.spoke && self.heard.elapsed() > SILENCE {
+            self.job.signs.wake(job::now_ms(), self.watches);
+        }
+        self.spoke = true;
+        let before = self.fills();
         self.on_screen(|s| s.process(data));
+        self.filled = before || self.fills() || enters_full_screen(data);
+        if self.job.signs.report.is_some() && clears_screen(data) {
+            self.job.signs.start_over();
+        }
         self.answered = false;
         for o in self.lines[stream].feed(data) {
             let (text, redraw) = match o {
@@ -120,10 +149,7 @@ impl Recorder {
             if text.trim().is_empty() {
                 continue;
             }
-            self.progress(&text);
-            if let Some(t) = &mut self.trail {
-                t.read(&text);
-            }
+            self.read(&text, !redraw);
             if !redraw {
                 self.job.lines += 1;
                 self.job.tail.push(text);
@@ -133,11 +159,30 @@ impl Recorder {
             }
         }
         let partial = self.lines[stream].partial();
-        self.progress(&partial);
+        if !self.filled {
+            self.progress(&partial);
+        }
         self.ask(None);
         self.job.last_output = job::now();
         self.heard = Instant::now();
         self.dirty = true;
+    }
+
+    /// Learns what it can from a line.
+    fn read(&mut self, text: &str, settled: bool) {
+        if self.filled {
+            return;
+        }
+        self.progress(text);
+        self.job.signs.read(text, settled);
+        if let Some(t) = &mut self.trail {
+            t.read(text);
+        }
+    }
+
+    fn fills(&self) -> bool {
+        let screen = self.screen.as_ref().map(|s| s.screen());
+        screen.is_some_and(|s| s.alternate_screen())
     }
 
     fn progress(&mut self, text: &str) {
@@ -158,6 +203,16 @@ impl Recorder {
                 self.screen = Some(screen);
             }
         }
+    }
+
+    /// What a program that fills its window shows, and nothing for any other.
+    fn full_screen(&self) -> Vec<String> {
+        let screen = self.screen.as_ref().map(|s| s.screen());
+        let Some(s) = screen.filter(|s| s.alternate_screen()) else {
+            return Vec::new();
+        };
+        let rows = s.rows(0, s.size().1.get());
+        rows.map(|r| r.trim_end().to_string()).collect()
     }
 
     /// The rows of the screen, and the one with the cursor.
@@ -366,6 +421,7 @@ impl Recorder {
     }
 
     fn save(&mut self) {
+        self.job.signs.screen = self.full_screen();
         // A full disk must never stop the user's command.
         let _ = self.job.save();
         self.dirty = false;
@@ -376,10 +432,7 @@ impl Recorder {
         for i in 0..2 {
             let rest = self.lines[i].partial();
             if !rest.is_empty() {
-                self.progress(&rest);
-                if let Some(t) = &mut self.trail {
-                    t.read(&rest);
-                }
+                self.read(&rest, true);
                 self.job.tail.push(rest);
             }
         }
@@ -388,6 +441,7 @@ impl Recorder {
         self.job.listens = false;
         self.job.ended = Some(job::now());
         self.job.exit = Some(code);
+        self.screen = None;
         self.save();
     }
 }
@@ -433,12 +487,16 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
         answered: false,
         sending: None,
         trail: None,
+        watches: false,
+        spoke: false,
+        filled: false,
         checked: Instant::now(),
         dirty: true,
         saved: Instant::now(),
         heard: Instant::now(),
     };
     let kind = known::describe(&rec.job.command, Some(&rec.job.folder)).1;
+    rec.watches = kind == Kind::Watcher;
     if landed::matters(kind) {
         let j = &rec.job;
         rec.trail = Some(Trail::new(&j.command, kind, &j.folder, j.started));
