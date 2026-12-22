@@ -24,6 +24,8 @@ pub struct Raw {
     pub cpu: f32,
     pub memory: u64,
     pub start: u64,
+    /// Processor time since it started, in milliseconds.
+    pub work: u64,
     pub ports: BTreeSet<Port>,
 }
 
@@ -54,6 +56,10 @@ pub struct Item {
     pub container: Option<Container>,
     /// Files that a download started without termi is writing.
     pub landed: Vec<Place>,
+    /// Processor time of all its processes since they started, in milliseconds.
+    pub work: u64,
+    /// The program that has the port this one could not get.
+    pub rival: Option<String>,
 }
 
 impl Item {
@@ -260,6 +266,8 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 job: job.cloned(),
                 container: None,
                 landed: Vec::new(),
+                work: members.iter().map(|p| p.work).sum(),
+                rival: None,
             })
         })
         .collect();
@@ -320,6 +328,8 @@ pub fn add_containers(items: &mut Vec<Item>, found: Vec<Container>, now: u64) {
         job: None,
         container: Some(c),
         landed: Vec::new(),
+        work: 0,
+        rival: None,
     }));
     sort(items);
 }
@@ -355,6 +365,8 @@ fn without_process(j: &Job) -> Item {
         job: Some(j.clone()),
         container: None,
         landed: Vec::new(),
+        work: 0,
+        rival: None,
     }
 }
 
@@ -481,6 +493,7 @@ impl Scanner {
             }
         }
         self.follow_downloads(&mut items);
+        name_rivals(&mut items);
         items
     }
 
@@ -522,6 +535,7 @@ impl Scanner {
                 cpu: p.cpu_usage(),
                 memory: p.memory(),
                 start: p.start_time(),
+                work: p.accumulated_cpu_time(),
                 ports: self
                     .ports
                     .get(&p.pid().as_u32())
@@ -544,6 +558,18 @@ impl Scanner {
                 });
             }
         }
+    }
+}
+
+/// Finds who has the port that a failed job wanted.
+fn name_rivals(items: &mut [Item]) {
+    let holders: HashMap<u16, String> = items
+        .iter()
+        .flat_map(|i| i.ports.iter().map(|p| (p.number, i.name.clone())))
+        .collect();
+    for i in items {
+        let port = i.job.as_ref().and_then(Job::wanted_port);
+        i.rival = port.and_then(|p| holders.get(&p).cloned());
     }
 }
 
