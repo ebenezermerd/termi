@@ -42,7 +42,7 @@ Rust and Swift was chosen because termi redraws constantly and stays open all da
 * **`termi`** is the screen. It reads the process table, the jobs folder and the settings file.
 * **`termi run <command>`** starts a command, passes everything through unchanged and records its progress.
 * **The jobs folder** (`~/.local/state/termi/jobs`) holds one file for each job. Only the user can read it, because output can contain secrets.
-* **The settings file** (`~/.config/termi/config.toml`) is plain text. The Mac app edits this same file. `termi set` changes one setting and keeps those it does not know.
+* **The settings file** (`~/.config/termi/config.toml`) is plain text. The Mac app edits this same file. `termi set` changes one setting and keeps those it does not know. The app never writes the file itself: it asks the `termi` inside it. The picture next to the settings is also drawn by `termi preview`, so the window cannot show something that the terminal does not do.
 
 ## Drawing
 
@@ -79,4 +79,6 @@ termi asks first and names what will stop. The user can turn that question off f
 1. The terminal screen with real processes, `termi run`, and the core drawings (done).
 2. Answering a question from inside termi (done), showing where finished files landed (done), and a first run screen (done).
 3. The remaining drawings and states, families of processes, and the star map for hundreds of processes (done).
-4. The Mac app for settings.
+4. A board of your own, and the Mac app for settings (done).
+5. Following what AI tools run without typing `termi run`, as a choice that is off at first.
+6. Watching in the background, so that there is history from before termi was opened, also as a choice.

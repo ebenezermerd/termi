@@ -1,7 +1,7 @@
 //! What the Mac app and scripts use to read and change the settings file.
 
 use crate::{config::Config, forms::Form, known::Kind, procs::Item, view};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 /// Changes one setting. An empty `value` removes an entry from a list such as `views`.
 pub fn set(config: &Config, path: &[&str], value: &str) -> Result<Config, String> {
@@ -31,9 +31,12 @@ pub fn set(config: &Config, path: &[&str], value: &str) -> Result<Config, String
     serde_json::from_value(all).map_err(|e| format!("{name} cannot be \"{value}\": {e}"))
 }
 
-/// Everything a window with settings needs, as JSON.
-pub fn describe(config: &Config, items: &[Item]) -> Value {
-    let form = |f: &Form| json!({"key": f, "name": f.name(), "about": f.about()});
+fn form(f: &Form) -> Value {
+    json!({"key": f, "name": f.name(), "about": f.about()})
+}
+
+/// The settings and what can be chosen, as JSON.
+pub fn describe(config: &Config) -> Value {
     let planned: Vec<Value> = [Form::Blocks, Form::Number, Form::Log]
         .iter()
         .map(form)
@@ -50,6 +53,11 @@ pub fn describe(config: &Config, items: &[Item]) -> Value {
             "forms": planned,
         })])
         .collect();
+    json!({"file": Config::path(), "values": config, "kinds": kinds})
+}
+
+/// The programs that can have a place on the board, and the drawings that fit each.
+pub fn programs(items: &[Item]) -> Value {
     let mut programs: Vec<Value> = Vec::new();
     for i in items {
         let forms: Vec<Value> = view::views(i).iter().map(form).collect();
@@ -61,12 +69,7 @@ pub fn describe(config: &Config, items: &[Item]) -> Value {
             programs.push(p);
         }
     }
-    let mut out = Map::new();
-    out.insert("file".into(), json!(Config::path()));
-    out.insert("values".into(), json!(config));
-    out.insert("kinds".into(), kinds.into());
-    out.insert("programs".into(), programs.into());
-    out.into()
+    programs.into()
 }
 
 #[cfg(test)]
@@ -108,9 +111,12 @@ mod tests {
 
     #[test]
     fn each_kind_offers_its_drawings() {
-        let all = describe(&Config::default(), &[crate::view::tests::item(None)]);
+        let all = describe(&Config::default());
         assert_eq!(all["kinds"].as_array().unwrap().len(), Kind::ALL.len() + 1);
-        assert_eq!(all["programs"][0]["project"], "shop");
+        assert_eq!(
+            programs(&[crate::view::tests::item(None)])[0]["project"],
+            "shop"
+        );
         let install = view::offers(Kind::Install);
         assert!(install.contains(&Form::Fill) && install.contains(&Form::Layers));
     }

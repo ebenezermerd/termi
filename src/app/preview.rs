@@ -12,6 +12,25 @@ use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 use serde_json::{json, Value};
 use std::io::Write;
 
+const OUTPUT: &str = "\
+reading the settings
+checking what is already there
+12 of 90 are new
+fetching the new ones
+writing to disk
+still going";
+
+const SCREEN: &str = "\
+# Notes for Friday
+
+Water the plants
+Call the printer about the posters
+Buy tape and string
+
+~
+~
+NORMAL   notes.md   3 lines";
+
 fn made_up(name: &str, project: &str, kind: Kind, seed: u32) -> Item {
     Item {
         key: name.into(),
@@ -98,8 +117,27 @@ fn sample(kind: Kind, f: f64) -> Item {
             tail: vec!["shard 63 flushed ok".into()],
             ..j
         }),
+        Kind::Watcher => going(Progress::Percent(0.0), 40).map(|mut j| {
+            let now = job::now_ms();
+            j.progress = None;
+            j.signs.bursts = 6;
+            // One moment of work every five seconds, seen from the picture's own clock.
+            let since = (f * 110.0) as u64 % 5000;
+            j.signs.woke = (0..4).rev().map(|n| now - since - n * 5000).collect();
+            j
+        }),
+        Kind::Editor => going(Progress::Percent(0.0), 0).map(|mut j| {
+            j.progress = None;
+            j.signs.screen = SCREEN.lines().map(String::from).collect();
+            j
+        }),
         _ => None,
     };
+    if let Some(j) = &mut i.job {
+        if j.tail.is_empty() {
+            j.tail = OUTPUT.lines().map(String::from).collect();
+        }
+    }
     if matches!(kind, Kind::Server | Kind::Database) {
         let number = if kind == Kind::Server { 5173 } else { 5432 };
         i.ports.insert(Port {
@@ -108,6 +146,46 @@ fn sample(kind: Kind, f: f64) -> Item {
         });
     }
     i
+}
+
+/// A program of this kind that can have the chosen drawing. Which ones fit depends on what a
+/// program says about its progress, so each way of saying it is tried.
+fn fitting(kind: Kind, form: Option<Form>, f: f64) -> Item {
+    let usual = sample(kind, f);
+    let fits = |i: &Item| form.is_none_or(|v| view::views(i).contains(&v));
+    if fits(&usual) {
+        return usual;
+    }
+    let q = share(f, 300.0);
+    let ways = [
+        Some(Progress::Count {
+            done: (q * 90.0).round(),
+            total: 90.0,
+            unit: "parts".into(),
+        }),
+        Some(Progress::Steps {
+            now: 1 + (q * 6.0) as usize,
+            total: 7,
+        }),
+        Some(Progress::Bytes {
+            done: q * 4.2e9,
+            total: 4.2e9,
+        }),
+        Some(Progress::Percent((q * 100.0).round())),
+        None,
+    ];
+    ways.into_iter()
+        .map(|progress| {
+            let mut i = usual.clone();
+            let mut job = i.job.take().or_else(|| going(Progress::Percent(0.0), 40));
+            if let Some(j) = &mut job {
+                j.progress = progress;
+            }
+            i.job = job;
+            i
+        })
+        .find(fits)
+        .unwrap_or(usual)
 }
 
 fn planned() -> Item {
@@ -161,32 +239,19 @@ fn mixture(f: f64) -> Vec<Item> {
     ]
 }
 
-fn cast(app: &App, page: &str, f: f64) -> Vec<Item> {
+fn cast(app: &App, known: &[Item], page: &str, f: f64) -> Vec<Item> {
     match page.split_once('/') {
         Some(("views", "scheduled")) => vec![planned()],
         Some(("views", key)) => Kind::ALL
             .iter()
             .filter(|k| k.key() == key)
-            .map(|k| sample(*k, f))
+            .map(|k| fitting(*k, app.config.views.get(key).copied(), f))
             .collect(),
         _ if page == "processes" => mixture(f),
         _ if page == "board" => {
-            let kinds = [Kind::Install, Kind::Build, Kind::Script, Kind::Server];
-            let tiles = app.config.board.tiles.iter().zip(kinds);
+            let tiles = app.config.board.tiles.iter();
             tiles
-                .map(|(t, k)| {
-                    // The real program may be of another kind, so take one that has its drawing.
-                    let mut i = [k]
-                        .into_iter()
-                        .chain(Kind::ALL)
-                        .map(|k| sample(k, f))
-                        .find(|i| t.view.is_none_or(|v| view::views(i).contains(&v)))
-                        .unwrap_or_else(|| sample(k, f));
-                    i.name = t.program.clone();
-                    i.project = t.project.clone();
-                    i.key = format!("{}-{:?}", i.name, i.project);
-                    i
-                })
+                .filter_map(|t| known.iter().find(|i| board::fits(t, i)).cloned())
                 .collect()
         }
         _ => [Kind::Install, Kind::Build, Kind::Script, Kind::Server]
@@ -236,6 +301,10 @@ fn busy(mut items: Vec<Item>, f: f64) -> Vec<Item> {
 struct Preview {
     app: App,
     page: String,
+    /// The programs that really run, for their kinds.
+    known: Vec<Item>,
+    /// Whether everything that runs has been looked at.
+    complete: bool,
     screen: Terminal<TestBackend>,
 }
 
@@ -247,7 +316,13 @@ impl Preview {
         app.theme = Theme::with(&app.config, true, true);
         let screen = Terminal::new(TestBackend::new(cols, rows)).map_err(io::Error::other)?;
         let page = page.to_string();
-        Ok(Preview { app, page, screen })
+        Ok(Preview {
+            app,
+            page,
+            known: Vec::new(),
+            complete: false,
+            screen,
+        })
     }
 
     fn step(&mut self) -> io::Result<Value> {
@@ -255,13 +330,17 @@ impl Preview {
         if self.app.history.is_empty() {
             // Otherwise the picture would start with nothing in its past.
             for n in (1..HISTORY).rev() {
-                self.app
-                    .update(busy(cast(&self.app, &self.page, f), f - n as f64));
+                self.app.update(busy(
+                    cast(&self.app, &self.known, &self.page, f),
+                    f - n as f64,
+                ));
             }
         }
-        self.app.update(busy(cast(&self.app, &self.page, f), f));
+        self.app
+            .update(busy(cast(&self.app, &self.known, &self.page, f), f));
         let page = self.page.clone();
         let app = &mut self.app;
+        app.ready = self.complete;
         self.screen
             .draw(|frame| {
                 let area = frame.area();
@@ -287,6 +366,8 @@ impl Preview {
                     if let Some(i) = app.items.first().cloned() {
                         app.card(frame, body, &i);
                     }
+                } else if t.plain {
+                    app.draw_list(frame, body);
                 } else {
                     app.pairs(frame, body);
                 }
@@ -319,7 +400,16 @@ pub fn preview(page: &str, cols: u16, rows: u16) -> io::Result<()> {
     let mut p = Preview::new(page, cols, rows, Config::load().unwrap_or_default())?;
     let mut settings = settings_changed_at();
     let mut last = Value::Null;
+    let (send, real) = channel();
+    if page == "board" {
+        // Programs are quick to read. Containers and schedules can take seconds.
+        p.known = procs::Scanner::default().scan();
+        thread::spawn(move || send.send(procs::gather()));
+    }
     loop {
+        if let Ok(items) = real.try_recv() {
+            (p.known, p.complete) = (items, true);
+        }
         let picture = p.step()?;
         // A still picture needs no repeating, but an empty line shows whether anyone reads.
         let line = if picture == last {
@@ -336,7 +426,9 @@ pub fn preview(page: &str, cols: u16, rows: u16) -> io::Result<()> {
             settings = at;
             if let Ok(c) = Config::load() {
                 let f = p.app.frame;
+                let known = (std::mem::take(&mut p.known), p.complete);
                 p = Preview::new(page, cols, rows, c)?;
+                (p.known, p.complete) = known;
                 p.app.frame = f;
             }
         }
@@ -361,6 +453,8 @@ mod tests {
                 view: None,
             });
             let mut p = Preview::new(&page, 54, 32, c).unwrap();
+            p.known = vec![sample(Kind::Server, 0.0)];
+            p.known[0].name = "Vite".into();
             p.step().unwrap();
             let one = p.step().unwrap();
             assert_eq!(one.as_array().unwrap().len(), 32);
@@ -369,8 +463,56 @@ mod tests {
                 .chars()
                 .filter(|c| ('⠁'..='⣿').contains(c))
                 .count();
-            assert!(dots > 10, "{page} has {dots}");
+            // An editor is shown as its own screen, which is text.
+            let text = one.to_string().contains("Water the plants");
+            assert!(dots > 10 || text, "{page} has {dots}");
         }
+    }
+
+    #[test]
+    fn every_drawing_on_offer_shows_in_the_picture() {
+        let forms = |k: &Value| -> Vec<Form> {
+            let all = k["forms"].as_array().unwrap().iter();
+            all.map(|f| serde_json::from_value(f["key"].clone()).unwrap())
+                .collect()
+        };
+        let all = crate::settings::describe(&Config::default());
+        for k in all["kinds"].as_array().unwrap() {
+            let key = k["key"].as_str().unwrap();
+            for form in forms(k) {
+                let mut c = Config::default();
+                c.views.insert(key.into(), form);
+                let mut p = Preview::new(&format!("views/{key}"), 54, 32, c).unwrap();
+                let picture = p.step().unwrap().to_string();
+                let now = view::form(&p.app.items[0], &p.app.config);
+                assert_eq!(now, form, "{key}");
+                let marks = picture.chars().filter(|c| !c.is_ascii()).count();
+                assert!(
+                    marks > 10 || picture.len() > 1500,
+                    "{key} {form:?} is empty"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_board_only_says_what_is_true() {
+        let mut c = Config::default();
+        for name in ["Vite", "Gone"] {
+            c.board.tiles.push(crate::config::Tile {
+                program: name.into(),
+                project: None,
+                view: None,
+            });
+        }
+        let mut p = Preview::new("board", 54, 32, c).unwrap();
+        let mut real = sample(Kind::Server, 0.0);
+        (real.name, real.by) = ("Vite".into(), "cron".into());
+        p.known = vec![real];
+        assert!(p.step().unwrap().to_string().contains("Looking for it."));
+        p.complete = true;
+        let text = p.step().unwrap().to_string();
+        assert!(text.contains("by cron") && text.contains("Not running now."));
     }
 
     #[test]

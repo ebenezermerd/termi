@@ -439,6 +439,24 @@ fn without_process(j: &Job) -> Item {
     }
 }
 
+/// All that runs now or is planned, read once. It takes a second or so.
+pub fn gather() -> Vec<Item> {
+    let mut scanner = Scanner::default();
+    let mut docker = crate::containers::Reader::default();
+    let nobody = std::collections::HashSet::new();
+    scanner.scan();
+    docker.read(&nobody);
+    // CPU use is measured between two readings.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let now = job::now();
+    let mut items = scanner.scan();
+    add_containers(&mut items, docker.read(&nobody).unwrap_or_default(), now);
+    add_plans(&mut items, crate::plans::Reader::default().read(), now);
+    let show = crate::config::Config::load().unwrap_or_default().show;
+    items.retain(|i| i.wanted(&show));
+    items
+}
+
 /// Parts of the system that use a port. They are only shown when the user wants them.
 fn system_parts(raw: &[Raw], items: &[Item]) -> Vec<Item> {
     let own = |p: &Raw| {

@@ -141,6 +141,18 @@ termi set show docker false
 
 termi also respects `NO_COLOR`.
 
+### The Mac app
+
+A window for the same settings, with a live picture of what each one does. It needs macOS 14 or later, and changes show in an open terminal at once.
+
+```bash
+git clone https://github.com/ebenezermerd/termi && cd termi
+mac/build.sh
+open "mac/build/termi settings.app"
+```
+
+It is built with Rust and Apple's command line tools (`xcode-select --install`). Xcode is not needed. Move it to your Applications folder to keep it.
+
 ## Contributing
 
 Ideas, bug reports and code are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
