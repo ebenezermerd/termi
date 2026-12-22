@@ -304,10 +304,11 @@ fn ask(socket: &Path, method: &str, path: &str, patience: Duration) -> io::Resul
     let mut s = UnixStream::connect(socket)?;
     s.set_read_timeout(Some(patience))?;
     s.set_write_timeout(Some(patience))?;
-    write!(
-        s,
+    // Sent in one piece, so that nobody can answer half a question.
+    let question = format!(
         "{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-    )?;
+    );
+    s.write_all(question.as_bytes())?;
     let mut all = Vec::new();
     s.take(LARGEST_ANSWER).read_to_end(&mut all)?;
     body(&all)
@@ -673,9 +674,14 @@ pub mod tests {
             let mut used = 0u64;
             for s in server.incoming() {
                 let mut s = s.unwrap();
-                let mut buf = [0; 1000];
-                let n = s.read(&mut buf).unwrap();
-                let text = if buf[..n].starts_with(b"GET /containers/json") {
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    let mut buf = [0; 1000];
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "the question was cut short");
+                    asked.extend_from_slice(&buf[..n]);
+                }
+                let text = if asked.starts_with(b"GET /containers/json") {
                     r#"[{"Id":"a1","Names":["/x"],"Image":"y","State":"running","Status":"Up 1 second"}]"#.to_string()
                 } else {
                     used += 50_000_000;
