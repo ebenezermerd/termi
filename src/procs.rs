@@ -2,6 +2,7 @@
 
 use crate::{
     config::home,
+    containers::{Condition, Container},
     job::{self, Job},
     known::{self, Kind, SHELLS},
 };
@@ -49,6 +50,13 @@ pub struct Item {
     pub memory: u64,
     pub start: u64,
     pub job: Option<Job>,
+    pub container: Option<Container>,
+}
+
+impl Item {
+    pub fn running(&self) -> bool {
+        !self.members.is_empty() || self.container.as_ref().is_some_and(Container::alive)
+    }
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -247,6 +255,7 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 members: members.iter().map(|p| (p.pid, p.start)).collect(),
                 folder,
                 job: job.cloned(),
+                container: None,
             })
         })
         .collect();
@@ -266,13 +275,48 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
             ended(j, now)
         }
     }));
+    sort(&mut items);
+    items
+}
+
+fn sort(items: &mut [Item]) {
     items.sort_by(|a, b| {
+        let boxed = |i: &Item| i.container.is_some();
+        let both = boxed(a) && boxed(b);
         order(a)
             .cmp(&order(b))
-            .then(b.start.cmp(&a.start))
-            .then(a.key.cmp(&b.key))
+            .then(boxed(a).cmp(&boxed(b)))
+            // Docker rounds its times, so containers go by project and name.
+            .then_with(|| {
+                if both {
+                    (&a.project, &a.name).cmp(&(&b.project, &b.name))
+                } else {
+                    b.start.cmp(&a.start)
+                }
+            })
+            .then_with(|| a.key.cmp(&b.key))
     });
-    items
+}
+
+/// Puts containers among the other items.
+pub fn add_containers(items: &mut Vec<Item>, found: Vec<Container>, now: u64) {
+    items.extend(found.into_iter().map(|c| Item {
+        key: format!("container-{}", c.id),
+        pid: c.id.bytes().map(u32::from).sum(),
+        members: Vec::new(),
+        name: c.name.clone(),
+        kind: c.kind,
+        project: c.project.clone(),
+        folder: c.folder.clone(),
+        by: "Docker".into(),
+        ports: c.ports.clone(),
+        cpu: c.cpu,
+        memory: c.memory,
+        start: now.saturating_sub(c.age),
+        job: None,
+        container: Some(c),
+    }));
+    sort(items);
 }
 
 /// Finished jobs stay for half an hour, failed ones for two.
@@ -306,11 +350,18 @@ fn without_process(j: &Job) -> Item {
         memory: 0,
         start: j.started,
         job: Some(j.clone()),
+        container: None,
     }
 }
 
 /// What needs the user comes first, background tools last.
 fn order(i: &Item) -> u8 {
+    if let Some(c) = &i.container {
+        return match c.condition {
+            Condition::Running | Condition::Paused => 4,
+            _ => 2,
+        };
+    }
     match (&i.job, i.kind) {
         (Some(j), _) if j.question.is_some() => 0,
         (Some(j), _) if j.ended.is_none() => 1,
@@ -431,6 +482,7 @@ impl Scanner {
             .processes()
             .values()
             .filter(|p| p.user_id().is_some_and(|u| **u == self.uid))
+            .filter(|p| !in_container(p.pid().as_u32()))
             .map(|p| Raw {
                 pid: p.pid().as_u32(),
                 parent: p.parent().map_or(0, Pid::as_u32),
@@ -468,6 +520,16 @@ impl Scanner {
             }
         }
     }
+}
+
+/// On Linux, programs in containers are in the same list. They have cards of their own.
+fn in_container(pid: u32) -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| {
+            ["docker", "containerd", "libpod"]
+                .iter()
+                .any(|n| c.contains(&format!("/{n}")) || c.contains(&format!("{n}-")))
+        })
 }
 
 /// The project a folder belongs to: the nearest one under version control.

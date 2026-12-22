@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod config;
+pub mod containers;
 pub mod forms;
 pub mod grid;
 pub mod job;

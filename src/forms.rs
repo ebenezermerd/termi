@@ -136,6 +136,26 @@ pub fn draw(form: Form, g: &mut Grid, x: &Facts, f: f64) -> String {
     }
 }
 
+/// A shipping container, for one that has nothing else to show.
+pub fn draw_crate(g: &mut Grid) {
+    let (w, h) = (g.fw(), g.fh());
+    let (l, r) = ((w * 0.12).round(), (w * 0.88).round());
+    let (t, b) = ((h * 0.22).round(), (h * 0.84).round());
+    let edge = if g.h > 70 { 2 } else { 1 };
+    for i in 0..edge {
+        let i = f64::from(i);
+        g.line((l, t + i), (r, t + i), DOT, 1);
+        g.line((l, b - i), (r, b - i), DOT, 1);
+        g.line((l + i, t), (l + i, b), DOT, 1);
+        g.line((r - i, t), (r - i, b), DOT, 1);
+    }
+    let ribs = ((r - l) / 4.0).floor().max(1.0);
+    for k in 1..ribs as usize {
+        let x = l + (r - l) * k as f64 / ribs;
+        g.line((x, t + 3.0), (x, b - 3.0), SOFT, 1);
+    }
+}
+
 fn round_up(x: f64) -> f64 {
     let mut base = 1.0;
     loop {
@@ -625,6 +645,10 @@ pub enum Mood {
     Quiet(String),
     /// It stopped with an error.
     Failed,
+    /// It stops and starts again and again.
+    Restarts,
+    /// It runs, but reports that something is wrong.
+    Warns,
     /// It finished. Holds the time it took and how many frames ago that was.
     Done(String, f64),
 }
@@ -636,6 +660,8 @@ impl Mood {
             Mood::Asks => "It stands still until you answer.",
             Mood::Quiet(_) => "The number is how long it has been silent.",
             Mood::Failed => "It broke off here. Its last lines are under Log.",
+            Mood::Restarts => "It keeps falling apart and starting again.",
+            Mood::Warns => "It runs, but its own health check fails.",
             Mood::Done(..) => "Finished. The number is how long it took.",
         }
     }
@@ -721,6 +747,36 @@ pub fn apply(mood: &Mood, g: &mut Grid, f: f64) {
                 let d = r * (0.2 + q * 0.65);
                 let level = if i % 3 == 0 { ACCENT } else { SOFT };
                 g.put(bx + a.cos() * d / DX, by + a.sin() * d / DY, level);
+            }
+        }
+        Mood::Restarts => {
+            let u = (f % 44.0) / 44.0;
+            let burst = ((u - 0.55) / 0.45).max(0.0);
+            g.remap(|x, y, l| {
+                if burst == 0.0 {
+                    let edge = u / 0.5;
+                    let level = if x / w > edge - 0.05 { ACCENT } else { DOT };
+                    return match l {
+                        FAINT => Some((x, y, FAINT)),
+                        _ => (x / w < edge).then_some((x, y, level)),
+                    };
+                }
+                let a = (y - cy).atan2(x - cx) + (noise(x, y) - 0.5) * 0.9;
+                let d = burst * (10.0 + noise(x * 5.0 + y, 1.0) * w * 0.42);
+                let level = if burst < 0.65 { ACCENT } else { SOFT };
+                let stays = l > FAINT && noise(x + y * 7.0, 4.0) >= burst * 0.55;
+                stays.then_some((x + a.cos() * d, y + a.sin() * d, level))
+            });
+        }
+        Mood::Warns => {
+            g.remap(|x, y, _| Some((x, y, DOT)));
+            let r = if big { 9.0 } else { 5.0 };
+            let q = if big { 2 } else { 1 };
+            for (a, b) in [(0.24, 0.34), (0.7, 0.68), (0.62, 0.24)] {
+                let (x, y) = ((w * a).round(), (h * b).round());
+                g.wipe(x - r, y - r + 1.0, x + r, y + r - 1.0);
+                let qf = q as f64;
+                g.digits("!", x - 2.0 * qf, y - 3.0 * qf, q, ACCENT);
             }
         }
         Mood::Done(time, age) if *age < 16.0 => {
@@ -812,6 +868,8 @@ mod tests {
             Some(Mood::Asks),
             Some(Mood::Quiet("6m".into())),
             Some(Mood::Failed),
+            Some(Mood::Restarts),
+            Some(Mood::Warns),
             Some(Mood::Done("1:48".into(), 5.0)),
             Some(Mood::Done("1:48".into(), 99.0)),
         ];

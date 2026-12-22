@@ -2,9 +2,11 @@
 
 use crate::{
     config::Config,
+    containers::{Container, Watcher},
     forms::{self, Form},
     grid::Grid,
     job,
+    known::Kind,
     procs::{self, Item, Scanner},
     theme::Theme,
     view::{self, State},
@@ -24,7 +26,7 @@ use ratatui::{
     Frame,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     process::{Command, Stdio},
     sync::mpsc::{channel, Receiver},
@@ -78,6 +80,9 @@ pub struct App {
     hits: Vec<(Rect, Do)>,
     frame: f64,
     quit: bool,
+    docker: Watcher,
+    /// Containers whose output is in the picture being drawn.
+    reading: HashSet<String>,
 }
 
 impl App {
@@ -105,6 +110,8 @@ impl App {
             hits: Vec::new(),
             frame: 0.0,
             quit: false,
+            docker: Watcher::default(),
+            reading: HashSet::new(),
         }
     }
 
@@ -119,7 +126,7 @@ impl App {
         }
         self.history
             .retain(|k, _| items.iter().any(|i| i.key == *k));
-        let running = |k: &String| items.iter().any(|i| i.key == *k && !i.members.is_empty());
+        let running = |k: &String| items.iter().any(|i| i.key == *k && i.running());
         self.stopping.retain(|k, _| running(k));
         if self.confirm.as_ref().is_some_and(|c| !running(&c.key)) {
             self.confirm = None;
@@ -219,20 +226,28 @@ impl App {
             }
             Do::AskStop => {
                 let Some(i) = self.current() else { return };
-                if i.members.is_empty() {
+                if !i.running() {
                     return self.say("It has already ended.");
                 }
+                // Docker waits ten seconds by itself before it forces anything.
+                let patience = Duration::from_secs(if i.container.is_some() { 12 } else { 4 });
                 self.confirm = Some(Confirm {
                     key: i.key.clone(),
                     force: self
                         .stopping
                         .get(&i.key)
-                        .is_some_and(|t| t.elapsed() > Duration::from_secs(4)),
+                        .is_some_and(|t| t.elapsed() > patience),
                 });
             }
             Do::Stop => {
                 let Some(c) = self.confirm.take() else { return };
                 let Some(i) = self.item(&c.key) else { return };
+                if let Some(b) = &i.container {
+                    let name = i.name.clone();
+                    self.docker.stop(b.id.clone(), name.clone(), c.force);
+                    self.stopping.insert(c.key, Instant::now());
+                    return self.say(format!("Asked Docker to stop {name}."));
+                }
                 let (name, n) = (i.name.clone(), procs::stop(&i.members, c.force));
                 if n == 0 {
                     self.say(format!("{name} could not be stopped."));
@@ -367,6 +382,7 @@ impl App {
 
     pub fn draw(&mut self, f: &mut Frame) {
         self.hits.clear();
+        self.reading.clear();
         let area = f.area();
         let t = self.theme;
         f.render_widget(Block::new().style(t.on(t.ground)), area);
@@ -383,6 +399,7 @@ impl App {
             self.everything(f, body);
         }
         self.footer(f, foot);
+        self.docker.look_at(std::mem::take(&mut self.reading));
     }
 
     fn header(&mut self, f: &mut Frame, r: Rect) {
@@ -407,7 +424,7 @@ impl App {
             .iter()
             .filter(|i| view::state(i, now) == State::Asks)
             .collect::<Vec<_>>();
-        let count = self.items.iter().filter(|i| !i.members.is_empty()).count();
+        let count = self.items.iter().filter(|i| i.running()).count();
         let count = format!("{count} running");
         let mut end = r.width.saturating_sub(count.len() as u16);
         if end > 20 {
@@ -460,7 +477,7 @@ impl App {
             return;
         }
         let (alive, address) = self.current().map_or((false, false), |i| {
-            (!i.members.is_empty(), !i.ports.is_empty())
+            (i.running(), !i.ports.is_empty() && i.kind != Kind::Database)
         });
         let keys: &[(&str, &str, Option<Do>)] = if self.typing {
             &[("Enter", "done", None), ("Esc", "clear", None)]
@@ -588,14 +605,14 @@ impl App {
             }
             State::Running if !t.plain => Span::from("●"),
             State::Done if !t.plain => Span::from("✓").fg(t.muted),
-            State::Asks | State::Failed => Span::from(format!(" {} ", st.word()))
+            _ if st.calls() => Span::from(format!(" {} ", st.word()))
                 .bg(t.accent)
                 .fg(t.ink),
             _ => Span::from(st.word()).fg(t.muted),
         }
     }
 
-    fn card(&self, f: &mut Frame, r: Rect, i: &Item) {
+    fn card(&mut self, f: &mut Frame, r: Rect, i: &Item) {
         let t = self.theme;
         let now = job::now();
         let chosen = self.selected.as_deref() == Some(i.key.as_str());
@@ -659,10 +676,13 @@ impl App {
     }
 
     /// Draws an item in its form and returns how to read it.
-    fn picture(&self, f: &mut Frame, r: Rect, i: &Item, now: u64) -> String {
+    fn picture(&mut self, f: &mut Frame, r: Rect, i: &Item, now: u64) -> String {
         let t = self.theme;
         let form = view::form(i, &self.config);
         if form == Form::Log {
+            if let Some(c) = &i.container {
+                self.reading.insert(c.id.clone());
+            }
             return self.log(f, r, i);
         }
         let history: Vec<f32> = self
@@ -672,7 +692,14 @@ impl App {
             .unwrap_or_default();
         let facts = view::facts(i, &history, now);
         let mut g = Grid::new(r.width as usize, r.height as usize);
-        let mut note = forms::draw(form, &mut g, &facts, self.frame);
+        let broken = matches!(view::state(i, now), State::Failed | State::Restarts);
+        let mut note = if broken && i.container.is_some() {
+            // There is no activity to draw, so the container itself is the picture.
+            forms::draw_crate(&mut g);
+            String::new()
+        } else {
+            forms::draw(form, &mut g, &facts, self.frame)
+        };
         if let Some(mut m) = view::mood(i, now) {
             if !self.config.movement {
                 if let forms::Mood::Done(_, age) = &mut m {
@@ -702,23 +729,34 @@ impl App {
 
     fn log(&self, f: &mut Frame, r: Rect, i: &Item) -> String {
         let t = self.theme;
-        let Some(j) = &i.job else {
-            let text = vec![
-                Line::from("Its output goes to another window, so termi can’t read it."),
-                Line::default(),
-                Line::from("Next time, start it with").fg(t.muted),
-                Line::from("termi run, then the command").bold(),
-            ];
-            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), r);
-            return "Output not available.".into();
+        let tail = match (&i.job, &i.container) {
+            (Some(j), _) => &j.tail,
+            (_, Some(Container { log: Some(l), .. })) => l,
+            (_, Some(_)) => {
+                f.render_widget(
+                    Paragraph::new("Asking Docker for its output.").fg(t.muted),
+                    r,
+                );
+                return String::new();
+            }
+            _ => {
+                let text = vec![
+                    Line::from("Its output goes to another window, so termi can’t read it."),
+                    Line::default(),
+                    Line::from("Next time, start it with").fg(t.muted),
+                    Line::from("termi run, then the command").bold(),
+                ];
+                f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), r);
+                return "Output not available.".into();
+            }
         };
-        let from = j.tail.len().saturating_sub(r.height as usize);
-        let lines: Vec<Line> = j.tail[from..]
+        let from = tail.len().saturating_sub(r.height as usize);
+        let lines: Vec<Line> = tail[from..]
             .iter()
             .map(|l| Line::from(cut(l, r.width as usize)))
             .collect();
         f.render_widget(Paragraph::new(lines), r);
-        if j.failed() {
+        if view::state(i, job::now()) == State::Failed {
             "The last lines it printed.".into()
         } else {
             "Latest output.".into()
@@ -756,7 +794,7 @@ impl App {
             Span::from("Stopping").fg(t.muted)
         } else {
             let st = view::state(&i, now);
-            let hot = matches!(st, State::Asks | State::Failed | State::Working);
+            let hot = st.calls() || st == State::Working;
             Span::from(st.word()).fg(if hot { t.accent } else { t.muted })
         };
         put(f, inner, inner.width - word.width() as u16, word);
@@ -789,7 +827,7 @@ impl App {
         at.text(f, Line::from(view::say(i, now)));
         at.y += 1;
         if let Some(c) = self.confirm.as_ref().filter(|c| c.key == i.key) {
-            let others = i.members.len() - 1;
+            let others = i.members.len().saturating_sub(1);
             let mut text = if c.force {
                 format!(
                     "{} did not stop when asked. Force it to stop? It cannot save its work first.",
@@ -804,6 +842,9 @@ impl App {
             }
             if let (Some(p), false) = (i.ports.first(), c.force) {
                 text += &format!(" localhost:{} will stop answering.", p.number);
+            }
+            if i.container.is_some() {
+                text += " It stays in Docker, so you can start it again there.";
             }
             at.text(f, Line::from(text).bold());
             at.y += 1;
@@ -894,12 +935,17 @@ fn cut_start(s: &str, w: usize) -> String {
     format!("…{end}")
 }
 
-fn watch_processes() -> Receiver<Vec<Item>> {
+fn watch_processes(docker: Watcher) -> Receiver<Vec<Item>> {
     let (tx, rx) = channel();
     thread::spawn(move || {
         let mut scanner = Scanner::default();
         let mut wait = Duration::from_millis(250);
-        while tx.send(scanner.scan()).is_ok() {
+        loop {
+            let mut items = scanner.scan();
+            procs::add_containers(&mut items, docker.found(), job::now());
+            if tx.send(items).is_err() {
+                break;
+            }
             // CPU use needs two readings, so the second one comes quickly.
             thread::sleep(wait);
             wait = Duration::from_secs(1);
@@ -931,7 +977,8 @@ fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut app = App::new(Config::load());
     let mut settings = settings_changed_at();
     let mut checked = Instant::now();
-    let found = watch_processes();
+    app.docker = Watcher::start();
+    let found = watch_processes(app.docker.clone());
     let mut seen = true;
     let mut last = Instant::now();
     let mut dirty = true;
@@ -961,6 +1008,10 @@ fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                 app.frame += 1.0;
             }
             dirty = true;
+        }
+        if let Some(text) = app.docker.problem() {
+            app.stopping.clear();
+            app.say(text);
         }
         while let Ok(items) = found.try_recv() {
             app.update(items);
@@ -1067,6 +1118,27 @@ mod tests {
         assert!(text(&mut a, 132, 40).contains("40 of 90 packages"));
         press(&mut a, KeyCode::Char('v'));
         assert!(text(&mut a, 132, 40).contains("from the centre out"));
+    }
+
+    #[test]
+    fn containers_have_cards_logs_and_a_clear_stop_question() {
+        let mut a = app(0);
+        let mut c = crate::containers::tests::listed("running", "Up 2 hours").unwrap();
+        c.log = Some(vec!["ready for connections".into()]);
+        let mut items = Vec::new();
+        procs::add_containers(&mut items, vec![c], job::now());
+        a.update(items);
+        let grid = text(&mut a, 132, 40);
+        assert!(grid.contains("shop") && grid.contains("Database, by Docker"));
+        assert!(grid.contains("1 running"));
+        press(&mut a, KeyCode::Enter);
+        for _ in 0..5 {
+            press(&mut a, KeyCode::Char('v'));
+        }
+        assert!(text(&mut a, 132, 40).contains("ready for connections"));
+        assert!(a.docker.look_at_now().contains("abc123"));
+        press(&mut a, KeyCode::Char('s'));
+        assert!(text(&mut a, 132, 40).contains("stays"));
     }
 
     #[test]

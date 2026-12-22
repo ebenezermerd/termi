@@ -105,6 +105,7 @@ const KNOWN: &[(&str, &str, &str, Kind)] = &[
     ("go", "test", "Go tests", Kind::Test),
     ("docker", "build", "Docker build", Kind::Build),
     ("docker", "pull", "Docker download", Kind::Download),
+    ("docker", "compose", "Docker Compose", Kind::Watcher),
     ("tsc", "-w", "TypeScript", Kind::Watcher),
     ("tsc", "--watch", "TypeScript", Kind::Watcher),
     ("tsc", "", "TypeScript check", Kind::Build),
@@ -368,6 +369,9 @@ mod tests {
             ("python manage.py runserver", "Django", Kind::Server),
             ("npm install left-pad", "npm install", Kind::Install),
             ("cargo build --release", "Cargo build", Kind::Build),
+            ("docker compose build", "Docker build", Kind::Build),
+            ("docker compose pull", "Docker download", Kind::Download),
+            ("docker compose up", "Docker Compose", Kind::Watcher),
             ("/opt/homebrew/bin/ollama serve", "Ollama", Kind::Server),
         ] {
             let got = lookup(&words(command));

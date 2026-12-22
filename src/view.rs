@@ -2,6 +2,7 @@
 
 use crate::{
     config::{home, Config},
+    containers::{Condition, OUT_OF_MEMORY},
     forms::{Facts, Form, Mood, Progress},
     known::Kind,
     procs::Item,
@@ -19,6 +20,9 @@ pub enum State {
     Quiet,
     Failed,
     Done,
+    Restarts,
+    Unhealthy,
+    Paused,
 }
 
 impl State {
@@ -30,15 +34,35 @@ impl State {
             State::Quiet => "Quiet",
             State::Failed => "Failed",
             State::Done => "Finished",
+            State::Restarts => "Restarting",
+            State::Unhealthy => "Unhealthy",
+            State::Paused => "Paused",
         }
     }
 
     pub fn live(self) -> bool {
-        matches!(self, State::Running | State::Working)
+        matches!(self, State::Running | State::Working | State::Unhealthy)
+    }
+
+    /// States that use the accent, because they need the user.
+    pub fn calls(self) -> bool {
+        matches!(
+            self,
+            State::Asks | State::Failed | State::Restarts | State::Unhealthy
+        )
     }
 }
 
 pub fn state(i: &Item, now: u64) -> State {
+    if let Some(c) = &i.container {
+        return match c.condition {
+            Condition::Running => State::Running,
+            Condition::Unhealthy => State::Unhealthy,
+            Condition::Restarting => State::Restarts,
+            Condition::Paused => State::Paused,
+            Condition::Failed(_) => State::Failed,
+        };
+    }
     let Some(j) = &i.job else {
         return State::Running;
     };
@@ -143,7 +167,12 @@ pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
 }
 
 pub fn mood(i: &Item, now: u64) -> Option<Mood> {
-    let j = i.job.as_ref()?;
+    let j = match (&i.job, state(i, now)) {
+        (_, State::Restarts) => return Some(Mood::Restarts),
+        (_, State::Unhealthy) => return Some(Mood::Warns),
+        (None, State::Failed) => return Some(Mood::Failed),
+        (job, _) => job.as_ref()?,
+    };
     Some(match state(i, now) {
         State::Asks => Mood::Asks,
         State::Quiet => Mood::Quiet(short(now.saturating_sub(j.last_output))),
@@ -248,6 +277,28 @@ pub fn say(i: &Item, now: u64) -> String {
         .as_ref()
         .map_or_else(String::new, |p| format!(" in {p}"));
     let what = format!("{}{place}.", i.kind.words());
+    if let Some(c) = &i.container {
+        let more = match c.condition {
+            Condition::Running if i.ports.is_empty() => {
+                "It has no port open on this computer.".to_string()
+            }
+            Condition::Running => reach(i),
+            Condition::Unhealthy => {
+                "It is running, but its own health check fails. Its output is under Log.".into()
+            }
+            Condition::Restarting => {
+                "It stops soon after it starts, and Docker keeps trying again. The reason is often under Log.".into()
+            }
+            Condition::Paused => "It is paused in Docker, so it does nothing for now.".into(),
+            Condition::Failed(OUT_OF_MEMORY) => {
+                "It used up the memory it was allowed, so it was shut down. Its last lines are under Log.".into()
+            }
+            Condition::Failed(code) => {
+                format!("It stopped with error {code}. Its last lines are under Log.")
+            }
+        };
+        return format!("{} container{place}. {more}", i.kind.words());
+    }
     let Some(j) = &i.job else {
         let more = match i.kind {
             Kind::Server | Kind::Database if i.ports.is_empty() => {
@@ -313,6 +364,17 @@ pub fn details(i: &Item, now: u64) -> Vec<(&'static str, String)> {
         ports.truncate(3);
         d.push(("Address", ports.join(", ")));
     }
+    if let Some(c) = &i.container {
+        d.push(("Image", c.image.clone()));
+        let word = if c.alive() { "Running for" } else { "Stopped" };
+        let ago = if c.alive() { "" } else { " ago" };
+        d.push((word, format!("{}{ago}", long(c.age))));
+        if c.alive() {
+            let using = format!("{:.1}% CPU, {}", i.cpu, size(i.memory as f64));
+            d.push(("Using", using));
+        }
+        return d;
+    }
     let end = i.job.as_ref().and_then(|j| j.ended);
     let word = if end.is_some() {
         "Ran for"
@@ -352,6 +414,7 @@ pub mod tests {
             memory: 240_000_000,
             start: 100,
             job,
+            container: None,
         }
     }
 

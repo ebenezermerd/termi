@@ -23,6 +23,8 @@ A terminal can run a dozen things at once and show them only as text. Servers ge
 |---|---|
 | Output, progress, steps, questions, exit code, how long it took | CPU, memory, folder, ports, parent process, how long it has run |
 
+Containers are the exception. Docker keeps their output and health, so termi reads both from Docker's local socket. It does not use the `docker` command.
+
 An operating system does not let one program read the past output of another. That is why progress is only shown for jobs started with `termi run`.
 
 ## Approaches considered
