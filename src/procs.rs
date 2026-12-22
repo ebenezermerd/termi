@@ -1,0 +1,655 @@
+//! Finds what is running and folds each program and its helpers into one item.
+
+use crate::{
+    config::home,
+    job::{self, Job},
+    known::{self, Kind, SHELLS},
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
+};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+/// One process as the system reports it.
+#[derive(Clone, Debug, Default)]
+pub struct Raw {
+    pub pid: u32,
+    pub parent: u32,
+    pub command: Vec<String>,
+    pub exe: Option<PathBuf>,
+    pub folder: Option<PathBuf>,
+    pub cpu: f32,
+    pub memory: u64,
+    pub start: u64,
+    pub ports: BTreeSet<Port>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Port {
+    pub number: u16,
+    /// Whether other computers can reach it.
+    pub open: bool,
+}
+
+/// One card on the screen.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub key: String,
+    pub pid: u32,
+    /// Every process that belongs to it, with its start time.
+    pub members: Vec<(u32, u64)>,
+    pub name: String,
+    pub kind: Kind,
+    pub project: Option<String>,
+    pub folder: Option<PathBuf>,
+    pub by: String,
+    pub ports: BTreeSet<Port>,
+    pub cpu: f32,
+    pub memory: u64,
+    pub start: u64,
+    pub job: Option<Job>,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Role {
+    /// An interactive shell or terminal. What it starts stands alone.
+    Host,
+    /// `sh -c`: only a step on the way to the real command.
+    Passage,
+    /// An AI tool. It is shown, and what it starts stands alone.
+    Assistant,
+    /// Part of the system or a desktop app, so not shown.
+    App,
+    /// termi itself.
+    Own,
+    Normal,
+}
+
+fn role(p: &Raw) -> Role {
+    let name = known::program(&p.command);
+    let exe = p.exe.as_deref().unwrap_or(Path::new("")).to_string_lossy();
+    if name == "termi" {
+        return Role::Own;
+    }
+    if known::lookup(&p.command).is_some_and(|k| k.1 == Kind::Assistant) {
+        return Role::Assistant;
+    }
+    if SHELLS.contains(&name.as_str()) {
+        let args = p.command.get(1..).unwrap_or_default();
+        let dash_c = args
+            .iter()
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'));
+        return if dash_c {
+            Role::Passage
+        } else if args.iter().any(|a| !a.starts_with('-')) {
+            Role::Normal
+        } else {
+            Role::Host
+        };
+    }
+    if matches!(
+        name.as_str(),
+        "login" | "tmux" | "screen" | "zellij" | "tmux: server"
+    ) || name.starts_with("iTermServer")
+    {
+        return Role::Host;
+    }
+    let system = [
+        "/System/",
+        "/usr/libexec/",
+        "/usr/sbin/",
+        "/Library/",
+        "/usr/lib/",
+        "/sbin/",
+    ];
+    // Python on a Mac runs from inside an app bundle of its own.
+    let bundled = exe.contains(".app/Contents/") && !exe.contains("Python.app");
+    // Apple keeps Git, Python and the build tools in folders like these.
+    let tool = [
+        "/Contents/Developer/",
+        "/Library/Developer/CommandLineTools/",
+        "/Library/Frameworks/Python.framework/",
+        "/Library/Java/",
+    ]
+    .iter()
+    .any(|s| exe.contains(s));
+    // A server or database counts even when an app brings it along.
+    let serves =
+        known::lookup(&p.command).is_some_and(|k| matches!(k.1, Kind::Server | Kind::Database));
+    let hidden = !tool && !serves && (bundled || system.iter().any(|s| exe.starts_with(s)));
+    if hidden || p.command.is_empty() {
+        return Role::App;
+    }
+    Role::Normal
+}
+
+/// The name of the desktop app that holds this program, such as "Cursor".
+fn app_name(p: &Raw) -> Option<String> {
+    p.exe
+        .as_deref()?
+        .iter()
+        .find_map(|part| part.to_str()?.strip_suffix(".app").map(String::from))
+}
+
+/// Folds processes into items. `me` is this copy of termi.
+pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
+    let by_pid: HashMap<u32, &Raw> = raw.iter().map(|p| (p.pid, p)).collect();
+    let job_of: HashMap<u32, &Job> = jobs
+        .iter()
+        .filter(|j| j.ended.is_none())
+        .filter(|j| {
+            by_pid
+                .get(&j.pid)
+                .is_some_and(|p| p.start.abs_diff(j.started) <= 3)
+        })
+        .map(|j| (j.pid, j))
+        .collect();
+    let roles: HashMap<u32, Role> = raw
+        .iter()
+        .map(|p| {
+            let r = role(p);
+            // A job is always shown, whatever kind of command it is.
+            let r = if job_of.contains_key(&p.pid) && r != Role::Assistant {
+                Role::Normal
+            } else {
+                r
+            };
+            (p.pid, r)
+        })
+        .collect();
+
+    // The process each one belongs to, or nothing when it is not shown.
+    let root = |p: &Raw| -> Option<u32> {
+        let mut best = match roles[&p.pid] {
+            Role::Normal | Role::Assistant => Some(p.pid),
+            _ => None,
+        };
+        let mut at = p;
+        for _ in 0..64 {
+            let stands_alone = job_of.contains_key(&at.pid) || roles[&at.pid] == Role::Assistant;
+            let Some(parent) = by_pid.get(&at.parent).filter(|q| q.pid != at.pid) else {
+                break;
+            };
+            if stands_alone {
+                break;
+            }
+            match roles[&parent.pid] {
+                Role::Normal => best = Some(parent.pid),
+                Role::Passage => {}
+                Role::Assistant => {
+                    let helper = best
+                        .and_then(|b| by_pid.get(&b))
+                        .is_some_and(|b| known::is_tool_helper(&b.command));
+                    if helper {
+                        best = Some(parent.pid);
+                    }
+                    break;
+                }
+                Role::Host | Role::App | Role::Own => break,
+            }
+            at = parent;
+        }
+        best
+    };
+
+    let mut groups: HashMap<u32, Vec<&Raw>> = HashMap::new();
+    for p in raw {
+        if let Some(r) = root(p) {
+            groups.entry(r).or_default().push(p);
+        }
+    }
+
+    let mut items: Vec<Item> = groups
+        .into_iter()
+        .filter_map(|(pid, mut members)| {
+            let top = by_pid[&pid];
+            let job = job_of.get(&pid).copied();
+            let ports: BTreeSet<Port> = members.iter().flat_map(|p| p.ports.clone()).collect();
+            // Commands that come and go in a blink would only flicker.
+            let brief = now.saturating_sub(top.start) < 2;
+            // What a desktop app starts for itself is part of that app.
+            let inner = roles[&pid] == Role::Normal
+                && ports.is_empty()
+                && by_pid
+                    .get(&top.parent)
+                    .is_some_and(|p| roles[&p.pid] == Role::App);
+            let small = known::is_shell_helper(&known::program(&top.command));
+            if job.is_none() && (brief || inner || small) {
+                return None;
+            }
+            members.sort_by_key(|p| (p.pid != pid, p.start, p.pid));
+            let folder = job.map(|j| j.folder.clone()).or(top.folder.clone());
+            let (name, kind) = if roles[&pid] == Role::Assistant {
+                known::lookup(&top.command).map(|k| (k.0.to_string(), k.1))?
+            } else {
+                members
+                    .iter()
+                    .find_map(|p| known::lookup(&p.command))
+                    .map(|k| (k.0.to_string(), k.1))
+                    .unwrap_or_else(|| known::guess(&top.command, folder.as_deref()))
+            };
+            let kind = match kind {
+                Kind::Script | Kind::Other if !ports.is_empty() => Kind::Server,
+                k => k,
+            };
+            Some(Item {
+                key: job.map_or_else(|| format!("{pid}-{}", top.start), |j| j.id.clone()),
+                pid,
+                name,
+                kind,
+                project: None,
+                by: started_by(top, &by_pid, &roles),
+                ports,
+                cpu: members.iter().map(|p| p.cpu).sum(),
+                memory: members.iter().map(|p| p.memory).sum(),
+                start: top.start,
+                members: members.iter().map(|p| (p.pid, p.start)).collect(),
+                folder,
+                job: job.cloned(),
+            })
+        })
+        .collect();
+
+    // Between the end of a command and its last record, the job is still there.
+    let closing = |j: &Job| {
+        j.ended.is_none()
+            && !by_pid.contains_key(&j.pid)
+            && by_pid
+                .get(&j.watcher)
+                .is_some_and(|w| roles[&w.pid] == Role::Own)
+    };
+    items.extend(jobs.iter().filter_map(|j| {
+        if closing(j) {
+            Some(without_process(j))
+        } else {
+            ended(j, now)
+        }
+    }));
+    items.sort_by(|a, b| {
+        order(a)
+            .cmp(&order(b))
+            .then(b.start.cmp(&a.start))
+            .then(a.key.cmp(&b.key))
+    });
+    items
+}
+
+/// Finished jobs stay for half an hour, failed ones for two.
+fn ended(j: &Job, now: u64) -> Option<Item> {
+    let ago = now.saturating_sub(j.ended?);
+    if ago > if j.failed() { 7200 } else { 1800 } {
+        return None;
+    }
+    Some(without_process(j))
+}
+
+fn without_process(j: &Job) -> Item {
+    let (name, kind) = known::lookup(&j.command)
+        .map(|k| (k.0.to_string(), k.1))
+        .unwrap_or_else(|| known::guess(&j.command, Some(&j.folder)));
+    Item {
+        key: j.id.clone(),
+        pid: j.pid,
+        members: Vec::new(),
+        name,
+        kind,
+        project: None,
+        folder: Some(j.folder.clone()),
+        by: if j.by.is_empty() {
+            "Not known".into()
+        } else {
+            j.by.clone()
+        },
+        ports: BTreeSet::new(),
+        cpu: 0.0,
+        memory: 0,
+        start: j.started,
+        job: Some(j.clone()),
+    }
+}
+
+/// What needs the user comes first, background tools last.
+fn order(i: &Item) -> u8 {
+    match (&i.job, i.kind) {
+        (Some(j), _) if j.question.is_some() => 0,
+        (Some(j), _) if j.ended.is_none() => 1,
+        (Some(j), _) if j.failed() => 2,
+        (None, Kind::Build | Kind::Install | Kind::Download | Kind::Test) => 3,
+        (None, Kind::Server | Kind::Database) => 4,
+        (Some(_), _) => 5,
+        (None, Kind::Assistant) => 7,
+        (None, _) => 6,
+    }
+}
+
+fn started_by(p: &Raw, by_pid: &HashMap<u32, &Raw>, roles: &HashMap<u32, Role>) -> String {
+    let mut shell = None;
+    let mut at = p;
+    for _ in 0..64 {
+        let Some(parent) = by_pid.get(&at.parent).filter(|q| q.pid != at.pid) else {
+            break;
+        };
+        match roles[&parent.pid] {
+            Role::Assistant => {
+                return known::lookup(&parent.command)
+                    .map_or_else(String::new, |k| k.0.to_string());
+            }
+            Role::Host if shell.is_none() => {
+                let name = known::program(&parent.command);
+                if SHELLS.contains(&name.as_str()) {
+                    shell = Some(format!("You, in {name}"));
+                } else if name.starts_with("tmux") {
+                    shell = Some("tmux".into());
+                }
+            }
+            Role::App if shell.is_none() => {
+                if let Some(app) = app_name(parent) {
+                    return app;
+                }
+            }
+            _ => {}
+        }
+        at = parent;
+    }
+    shell.unwrap_or_else(|| "Not known".into())
+}
+
+/// Names whoever started this copy of termi, such as "Claude Code".
+pub fn who_started_this() -> String {
+    let mut scanner = Scanner::default();
+    scanner.refresh();
+    let raw = scanner.raw();
+    let by_pid: HashMap<u32, &Raw> = raw.iter().map(|p| (p.pid, p)).collect();
+    let roles = raw.iter().map(|p| (p.pid, role(p))).collect();
+    by_pid
+        .get(&std::process::id())
+        .map_or_else(String::new, |p| started_by(p, &by_pid, &roles))
+}
+
+/// Reads the process table. Keep one of these, because CPU use needs two readings.
+pub struct Scanner {
+    system: System,
+    uid: u32,
+    ports: HashMap<u32, BTreeSet<Port>>,
+    projects: HashMap<PathBuf, Option<String>>,
+    round: u32,
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        Scanner {
+            system: System::new(),
+            // SAFETY: getuid cannot fail and touches no memory.
+            uid: unsafe { libc::getuid() },
+            ports: HashMap::new(),
+            projects: HashMap::new(),
+            round: 0,
+        }
+    }
+}
+
+impl Scanner {
+    fn refresh(&mut self) {
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .with_cwd(UpdateKind::OnlyIfNotSet)
+                .without_tasks(),
+        );
+    }
+
+    pub fn scan(&mut self) -> Vec<Item> {
+        self.refresh();
+        // Ports change rarely and cost more to read.
+        if self.round.is_multiple_of(3) {
+            self.read_ports();
+        }
+        self.round = self.round.wrapping_add(1);
+        let raw = self.raw();
+        let mut items = fold(&raw, &job::read_all(), job::now());
+        for i in &mut items {
+            if let Some(folder) = &i.folder {
+                i.project = self
+                    .projects
+                    .entry(folder.clone())
+                    .or_insert_with(|| project(folder))
+                    .clone();
+            }
+        }
+        items
+    }
+
+    fn raw(&self) -> Vec<Raw> {
+        self.system
+            .processes()
+            .values()
+            .filter(|p| p.user_id().is_some_and(|u| **u == self.uid))
+            .map(|p| Raw {
+                pid: p.pid().as_u32(),
+                parent: p.parent().map_or(0, Pid::as_u32),
+                command: known::split(
+                    &p.cmd()
+                        .iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                ),
+                exe: p.exe().map(Path::to_path_buf),
+                folder: p.cwd().map(Path::to_path_buf),
+                cpu: p.cpu_usage(),
+                memory: p.memory(),
+                start: p.start_time(),
+                ports: self
+                    .ports
+                    .get(&p.pid().as_u32())
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn read_ports(&mut self) {
+        let Ok(all) = listeners::get_all() else {
+            return;
+        };
+        self.ports.clear();
+        for l in all {
+            if l.protocol == listeners::Protocol::TCP && l.state == listeners::SocketState::Listen {
+                self.ports.entry(l.process.pid).or_default().insert(Port {
+                    number: l.socket.port(),
+                    open: !l.socket.ip().is_loopback(),
+                });
+            }
+        }
+    }
+}
+
+/// The project a folder belongs to: the nearest one under version control.
+fn project(folder: &Path) -> Option<String> {
+    let home = home();
+    let inside: Vec<&Path> = folder
+        .ancestors()
+        .take_while(|p| *p != home && p.parent().is_some())
+        .collect();
+    let holds = |names: &[&str]| {
+        inside
+            .iter()
+            .find(|p| names.iter().any(|n| p.join(n).exists()))
+            .copied()
+    };
+    holds(&[".git"])
+        .or_else(|| holds(&["package.json", "Cargo.toml", "pyproject.toml", "go.mod"]))
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+}
+
+/// Asks the members of an item to stop. Returns how many were asked.
+///
+/// Each one is checked again first, because the system reuses process numbers.
+pub fn stop(members: &[(u32, u64)], force: bool) -> usize {
+    let pids: Vec<Pid> = members.iter().map(|m| Pid::from_u32(m.0)).collect();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    members
+        .iter()
+        .filter(|(pid, start)| {
+            *pid > 1
+                && *pid != std::process::id()
+                && system
+                    .process(Pid::from_u32(*pid))
+                    .is_some_and(|p| p.start_time() == *start)
+        })
+        // SAFETY: kill has no memory effects. The number was checked just above.
+        .filter(|(pid, _)| unsafe { libc::kill(*pid as i32, signal) } == 0)
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(pid: u32, parent: u32, command: &str) -> Raw {
+        Raw {
+            pid,
+            parent,
+            command: command.split(' ').map(String::from).collect(),
+            exe: Some(PathBuf::from("/opt/bin/x")),
+            folder: Some("/code/shop".into()),
+            cpu: 1.0,
+            start: 100,
+            ..Raw::default()
+        }
+    }
+
+    fn names(items: &[Item]) -> Vec<(&str, usize)> {
+        items
+            .iter()
+            .map(|i| (i.name.as_str(), i.members.len()))
+            .collect()
+    }
+
+    #[test]
+    fn a_server_and_its_helpers_become_one_item() {
+        let mut next = raw(12, 11, "next-server");
+        next.ports.insert(Port {
+            number: 3000,
+            open: false,
+        });
+        let all = [
+            raw(5, 1, "-zsh"),
+            raw(10, 5, "npm run dev"),
+            raw(11, 10, "sh -c next"),
+            next,
+        ];
+        let items = fold(&all, &[], 1000);
+        assert_eq!(names(&items), [("Next.js", 3)]);
+        assert_eq!(items[0].by, "You, in zsh");
+        assert_eq!(items[0].ports.len(), 1);
+        assert_eq!(items[0].cpu, 3.0);
+    }
+
+    #[test]
+    fn work_started_by_an_ai_tool_stands_alone_but_its_helpers_do_not() {
+        let all = [
+            raw(5, 1, "claude"),
+            raw(6, 5, "node firecrawl-mcp"),
+            raw(7, 5, "zsh -c x"),
+            raw(8, 7, "npm install"),
+        ];
+        let items = fold(&all, &[], 1000);
+        assert_eq!(names(&items), [("npm install", 1), ("Claude Code", 2)]);
+        assert_eq!(items[0].by, "Claude Code");
+    }
+
+    #[test]
+    fn desktop_apps_shells_and_termi_are_left_out() {
+        let mut app = raw(5, 1, "Cursor");
+        app.exe = Some("/Applications/Cursor.app/Contents/MacOS/Cursor".into());
+        let all = [
+            app,
+            raw(6, 5, "-zsh"),
+            raw(7, 6, "termi"),
+            raw(8, 6, "node worker.js"),
+        ];
+        let items = fold(&all, &[], 1000);
+        assert_eq!(names(&items), [("worker", 1)]);
+    }
+
+    #[test]
+    fn developer_tools_in_system_folders_are_shown() {
+        for exe in [
+            "/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home/bin/java",
+            "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
+        ] {
+            let mut p = raw(5, 1, "tool x");
+            p.exe = Some(exe.into());
+            assert_eq!(role(&p), Role::Normal, "{exe}");
+        }
+        let mut p = raw(5, 1, "postgres -D data");
+        p.exe = Some("/Applications/Postgres.app/Contents/Versions/17/bin/postgres".into());
+        assert_eq!(role(&p), Role::Normal);
+    }
+
+    #[test]
+    fn a_job_is_shown_even_when_it_is_a_shell_command() {
+        let job = Job {
+            id: "1".into(),
+            pid: 8,
+            started: 100,
+            command: vec!["sh".into(), "-c".into(), "x".into()],
+            ..Job::default()
+        };
+        let all = [
+            raw(7, 1, "termi run"),
+            raw(8, 7, "sh -c x"),
+            raw(9, 8, "sleep 5"),
+        ];
+        let items = fold(&all, std::slice::from_ref(&job), 101);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].job.is_some());
+        // The command is gone, but termi run has not written the end yet.
+        let mut job = job;
+        job.watcher = 7;
+        assert_eq!(fold(&all[..1], std::slice::from_ref(&job), 101).len(), 1);
+        assert!(fold(&[], std::slice::from_ref(&job), 101).is_empty());
+        // Another process that was given the same number is not this job.
+        let mut other = all;
+        other[1].start = 900;
+        assert!(fold(&other, &[job], 1000).iter().all(|i| i.job.is_none()));
+    }
+
+    #[test]
+    fn a_loop_of_parents_ends() {
+        let all = [raw(8, 9, "a"), raw(9, 8, "b")];
+        assert!(!fold(&all, &[], 1000).is_empty());
+    }
+
+    #[test]
+    fn stop_checks_that_it_is_still_the_same_process() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert_eq!(stop(&[(child.id(), 1)], false), 0);
+        assert!(child.try_wait().unwrap().is_none());
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        let start = system
+            .process(Pid::from_u32(child.id()))
+            .unwrap()
+            .start_time();
+        assert_eq!(stop(&[(child.id(), start)], false), 1);
+        child.wait().unwrap();
+    }
+}

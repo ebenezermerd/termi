@@ -1,0 +1,1103 @@
+//! The screen: a grid of everything that runs, and a close view of one thing.
+
+use crate::{
+    config::Config,
+    forms::{self, Form},
+    grid::Grid,
+    job,
+    procs::{self, Item, Scanner},
+    theme::Theme,
+    view::{self, State},
+};
+use crossterm::{
+    event::{
+        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    },
+    execute,
+};
+use ratatui::{
+    layout::{Position, Rect},
+    style::{Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Paragraph, Wrap},
+    Frame,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    process::{Command, Stdio},
+    sync::mpsc::{channel, Receiver},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+const FRAME: Duration = Duration::from_millis(110);
+const HISTORY: usize = 240;
+const CARD_W: u16 = 31;
+const CARD_H: u16 = 17;
+const GAP: u16 = 1;
+
+#[derive(Clone, PartialEq, Debug)]
+enum Do {
+    Home,
+    Open(String),
+    Show(Form),
+    AskStop,
+    Stop,
+    Keep,
+    Folder,
+    Browser,
+    Page(isize),
+    Search,
+}
+
+struct Confirm {
+    key: String,
+    /// Set after the polite request was ignored.
+    force: bool,
+}
+
+pub struct App {
+    config: Config,
+    theme: Theme,
+    problem: Option<String>,
+    items: Vec<Item>,
+    history: HashMap<String, VecDeque<f32>>,
+    ready: bool,
+    selected: Option<String>,
+    focus: bool,
+    search: String,
+    typing: bool,
+    confirm: Option<Confirm>,
+    /// What was asked to stop, and when.
+    stopping: HashMap<String, Instant>,
+    note: Option<(String, Instant)>,
+    per_page: usize,
+    columns: usize,
+    hits: Vec<(Rect, Do)>,
+    frame: f64,
+    quit: bool,
+}
+
+impl App {
+    pub fn new(config: Result<Config, String>) -> App {
+        let (config, problem) = match config {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e)),
+        };
+        App {
+            theme: Theme::new(&config),
+            config,
+            problem,
+            items: Vec::new(),
+            history: HashMap::new(),
+            ready: false,
+            selected: None,
+            focus: false,
+            search: String::new(),
+            typing: false,
+            confirm: None,
+            stopping: HashMap::new(),
+            note: None,
+            per_page: 8,
+            columns: 4,
+            hits: Vec::new(),
+            frame: 0.0,
+            quit: false,
+        }
+    }
+
+    pub fn update(&mut self, items: Vec<Item>) {
+        for i in &items {
+            let h = self.history.entry(i.key.clone()).or_default();
+            // The cube root keeps light work visible next to heavy work.
+            h.push_back((i.cpu / 100.0).clamp(0.0, 1.0).cbrt());
+            if h.len() > HISTORY {
+                h.pop_front();
+            }
+        }
+        self.history
+            .retain(|k, _| items.iter().any(|i| i.key == *k));
+        let running = |k: &String| items.iter().any(|i| i.key == *k && !i.members.is_empty());
+        self.stopping.retain(|k, _| running(k));
+        if self.confirm.as_ref().is_some_and(|c| !running(&c.key)) {
+            self.confirm = None;
+        }
+        if let Some(k) = &self.selected {
+            if !items.iter().any(|i| i.key == *k) {
+                if self.focus {
+                    let name = self.item(k).map_or("It", |i| i.name.as_str());
+                    self.note = Some((format!("{name} has ended."), Instant::now()));
+                }
+                self.selected = None;
+                self.focus = false;
+            }
+        }
+        self.items = items;
+        self.ready = true;
+    }
+
+    fn item(&self, key: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.key == key)
+    }
+
+    fn current(&self) -> Option<&Item> {
+        self.item(self.selected.as_deref()?)
+    }
+
+    fn shown(&self) -> Vec<&Item> {
+        let q = self.search.to_lowercase();
+        self.items
+            .iter()
+            .filter(|i| {
+                q.is_empty()
+                    || i.name.to_lowercase().contains(&q)
+                    || i.by.to_lowercase().contains(&q)
+                    || i.kind.words().to_lowercase().contains(&q)
+                    || i.project
+                        .as_ref()
+                        .is_some_and(|p| p.to_lowercase().contains(&q))
+                    || i.ports
+                        .iter()
+                        .any(|p| p.number.to_string().starts_with(q.trim_start_matches(':')))
+            })
+            .collect()
+    }
+
+    fn index(&self) -> Option<usize> {
+        let key = self.selected.as_deref()?;
+        self.shown().iter().position(|i| i.key == key)
+    }
+
+    fn step(&mut self, by: isize) {
+        let shown = self.shown();
+        if shown.is_empty() {
+            return;
+        }
+        let last = shown.len() as isize - 1;
+        let to = self.index().map_or(0, |i| (i as isize + by).clamp(0, last));
+        self.selected = Some(shown[to as usize].key.clone());
+        self.confirm = None;
+    }
+
+    fn page(&mut self, by: isize) {
+        let shown = self.shown();
+        let n = self.per_page.max(1);
+        let pages = shown.len().div_ceil(n).max(1) as isize;
+        let at = (self.index().unwrap_or(0) / n) as isize;
+        let to = (at + by).rem_euclid(pages) as usize * n;
+        self.selected = shown.get(to).map(|i| i.key.clone());
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.note = Some((text.into(), Instant::now()));
+    }
+
+    fn act(&mut self, what: Do) {
+        match what {
+            Do::Home => {
+                self.focus = false;
+                self.confirm = None;
+            }
+            Do::Open(key) => {
+                self.selected = Some(key);
+                self.focus = true;
+                self.typing = false;
+            }
+            Do::Show(form) => {
+                let Some(kind) = self.current().map(|i| i.kind) else {
+                    return;
+                };
+                self.config.views.insert(kind.key().into(), form);
+                // A file that could not be read must not be written over.
+                if self.problem.is_none() {
+                    if let Err(e) = self.config.save() {
+                        self.say(format!("The view could not be saved: {e}"));
+                    }
+                }
+            }
+            Do::AskStop => {
+                let Some(i) = self.current() else { return };
+                if i.members.is_empty() {
+                    return self.say("It has already ended.");
+                }
+                self.confirm = Some(Confirm {
+                    key: i.key.clone(),
+                    force: self
+                        .stopping
+                        .get(&i.key)
+                        .is_some_and(|t| t.elapsed() > Duration::from_secs(4)),
+                });
+            }
+            Do::Stop => {
+                let Some(c) = self.confirm.take() else { return };
+                let Some(i) = self.item(&c.key) else { return };
+                let (name, n) = (i.name.clone(), procs::stop(&i.members, c.force));
+                if n == 0 {
+                    self.say(format!("{name} could not be stopped."));
+                } else {
+                    self.stopping.insert(c.key, Instant::now());
+                    self.say(format!("Asked {name} to stop."));
+                }
+            }
+            Do::Keep => self.confirm = None,
+            Do::Folder => match self.current().and_then(|i| i.folder.clone()) {
+                Some(f) => self.launch(f.as_os_str()),
+                None => self.say("Its folder is not known."),
+            },
+            Do::Browser => match self.current().and_then(|i| i.ports.first().copied()) {
+                Some(p) => self.launch(format!("http://localhost:{}", p.number).as_ref()),
+                None => self.say("It has no address to open."),
+            },
+            Do::Page(by) => self.page(by),
+            Do::Search => {
+                self.focus = false;
+                self.typing = true;
+            }
+        }
+    }
+
+    fn launch(&mut self, target: &std::ffi::OsStr) {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let done = Command::new(program)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !done.is_ok_and(|s| s.success()) {
+            self.say(format!("Could not open {}.", target.to_string_lossy()));
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent) {
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            if k.code == KeyCode::Char('c') {
+                self.quit = true;
+            }
+            return;
+        }
+        if self.typing {
+            match k.code {
+                KeyCode::Esc => {
+                    self.search.clear();
+                    self.typing = false;
+                }
+                KeyCode::Enter => {
+                    self.typing = false;
+                    let top = self.shown().first().map(|i| i.key.clone());
+                    if let Some(key) = top.filter(|_| !self.search.is_empty()) {
+                        self.act(Do::Open(key));
+                    }
+                }
+                KeyCode::Down => self.typing = false,
+                KeyCode::Backspace => {
+                    self.search.pop();
+                }
+                KeyCode::Char(c) => self.search.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if self.confirm.is_some() {
+            match k.code {
+                KeyCode::Char('y') | KeyCode::Enter => self.act(Do::Stop),
+                KeyCode::Char('n') | KeyCode::Esc => self.act(Do::Keep),
+                _ => {}
+            }
+            return;
+        }
+        match (k.code, self.focus) {
+            (KeyCode::Char('q'), _) => self.quit = true,
+            (KeyCode::Char('/'), _) => self.act(Do::Search),
+            (KeyCode::Esc | KeyCode::Char('a'), true) => self.act(Do::Home),
+            (KeyCode::Esc, false) => self.search.clear(),
+            (KeyCode::Left, _) => self.step(-1),
+            (KeyCode::Right, _) => self.step(1),
+            (KeyCode::Up, false) => self.step(-(self.columns as isize)),
+            (KeyCode::Down, false) => self.step(self.columns as isize),
+            (KeyCode::Char('n') | KeyCode::PageDown, false) => self.act(Do::Page(1)),
+            (KeyCode::Char('p') | KeyCode::PageUp, false) => self.act(Do::Page(-1)),
+            (KeyCode::Enter, false) => {
+                if self.selected.is_none() {
+                    self.step(0);
+                }
+                self.focus = self.selected.is_some();
+            }
+            (KeyCode::Char('v'), true) => {
+                if let Some(i) = self.current() {
+                    let all = view::views(i);
+                    let now = view::form(i, &self.config);
+                    let at = all.iter().position(|f| *f == now).unwrap_or(0);
+                    self.act(Do::Show(all[(at + 1) % all.len()]));
+                }
+            }
+            (KeyCode::Char('s'), true) => self.act(Do::AskStop),
+            (KeyCode::Char('o'), true) => self.act(Do::Folder),
+            (KeyCode::Char('w'), true) => self.act(Do::Browser),
+            _ => {}
+        }
+    }
+
+    pub fn event(&mut self, e: &Event) {
+        match e {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(*k),
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let at = Position::new(m.column, m.row);
+                    let hit = self.hits.iter().rev().find(|(r, _)| r.contains(at));
+                    if let Some((_, what)) = hit.cloned() {
+                        self.act(what);
+                    }
+                }
+                MouseEventKind::ScrollDown if !self.focus => self.act(Do::Page(1)),
+                MouseEventKind::ScrollUp if !self.focus => self.act(Do::Page(-1)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // Drawing
+
+    pub fn draw(&mut self, f: &mut Frame) {
+        self.hits.clear();
+        let area = f.area();
+        let t = self.theme;
+        f.render_widget(Block::new().style(t.on(t.ground)), area);
+        if area.width < 24 || area.height < 8 {
+            f.render_widget(Paragraph::new("Make this window larger."), area);
+            return;
+        }
+        self.header(f, Rect::new(2, 0, area.width - 4, 1));
+        let foot = Rect::new(2, area.height - 1, area.width - 4, 1);
+        let body = Rect::new(2, 2, area.width - 4, area.height - 4);
+        if self.focus && self.current().is_some() {
+            self.close(f, body);
+        } else {
+            self.everything(f, body);
+        }
+        self.footer(f, foot);
+    }
+
+    fn header(&mut self, f: &mut Frame, r: Rect) {
+        let t = self.theme;
+        let now = job::now();
+        put(f, r, 0, Span::from("termi").bold());
+        let tab = if self.focus {
+            Style::new().bg(t.key)
+        } else {
+            Style::new().bg(t.text).fg(t.ground)
+        };
+        let tab = if t.plain && !self.focus {
+            tab.add_modifier(Modifier::REVERSED)
+        } else {
+            tab
+        };
+        put(f, r, 7, Span::styled(" Everything ", tab));
+        self.hit(r, 7, 12, Do::Home);
+
+        let asks = self
+            .items
+            .iter()
+            .filter(|i| view::state(i, now) == State::Asks)
+            .collect::<Vec<_>>();
+        let count = self.items.iter().filter(|i| !i.members.is_empty()).count();
+        let count = format!("{count} running");
+        let mut end = r.width.saturating_sub(count.len() as u16);
+        if end > 20 {
+            put(f, r, end, Span::from(count).fg(t.muted));
+        }
+        if let Some(first) = asks.first() {
+            let text = match asks.len() {
+                1 => " 1 asks you ".to_string(),
+                n => format!(" {n} ask you "),
+            };
+            let w = text.len() as u16;
+            end = end.saturating_sub(w + 2);
+            let open = Do::Open(first.key.clone());
+            if end > 20 {
+                put(f, r, end, Span::from(text).bg(t.accent).fg(t.ink));
+                self.hit(r, end, w, open);
+            }
+        }
+        if r.width >= 76 {
+            put(f, r, 22, Span::from("Find"));
+            let hint = "name, port or project";
+            let field = if self.search.is_empty() && !self.typing {
+                Span::from(format!(" {hint:<27}")).fg(t.muted)
+            } else {
+                let cursor = if self.typing { "▏" } else { "" };
+                Span::from(format!(" {:<27}", format!("{}{cursor}", self.search)))
+            };
+            put(f, r, 27, field.bg(t.card));
+            self.hit(r, 22, 33, Do::Search);
+        } else if self.typing || !self.search.is_empty() {
+            put(f, r, 21, Span::from(format!("/{}", self.search)));
+        }
+    }
+
+    fn footer(&mut self, f: &mut Frame, r: Rect) {
+        let t = self.theme;
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|n| n.1.elapsed() > Duration::from_secs(5))
+        {
+            self.note = None;
+        }
+        let problem = self
+            .problem
+            .as_ref()
+            .map(|p| format!("The settings file has a mistake. {}", p.replace('\n', " ")));
+        if let Some(text) = self.note.as_ref().map(|n| n.0.clone()).or(problem) {
+            f.render_widget(Paragraph::new(text), r);
+            return;
+        }
+        let (alive, address) = self.current().map_or((false, false), |i| {
+            (!i.members.is_empty(), !i.ports.is_empty())
+        });
+        let keys: &[(&str, &str, Option<Do>)] = if self.typing {
+            &[("Enter", "done", None), ("Esc", "clear", None)]
+        } else if self.confirm.is_some() {
+            &[
+                ("y", "stop it", Some(Do::Stop)),
+                ("n", "keep it", Some(Do::Keep)),
+            ]
+        } else if self.focus {
+            &[
+                ("a", "everything", Some(Do::Home)),
+                ("← →", "next", None),
+                ("v", "change view", None),
+                ("s", "stop", Some(Do::AskStop)),
+                ("o", "open folder", Some(Do::Folder)),
+                ("w", "open in browser", Some(Do::Browser)),
+                ("q", "quit", None),
+            ]
+        } else {
+            &[
+                ("arrows", "choose", None),
+                ("Enter", "open", None),
+                ("/", "find", Some(Do::Search)),
+                ("n", "next page", Some(Do::Page(1))),
+                ("q", "quit", None),
+            ]
+        };
+        let mut x = 0;
+        for (key, what, hit) in keys {
+            let w = (key.chars().count() + what.len() + 3) as u16;
+            let useless = (*what == "stop" && !alive) || (*what == "open in browser" && !address);
+            if useless {
+                continue;
+            }
+            if x + w > r.width {
+                break;
+            }
+            let k = Span::from(format!(" {key} ")).bg(t.key);
+            let kw = k.width() as u16;
+            put(f, r, x, k);
+            put(f, r, x + kw + 1, Span::from(*what).fg(t.muted));
+            if let Some(h) = hit {
+                self.hit(r, x, w, h.clone());
+            }
+            x += w + 2;
+        }
+    }
+
+    fn hit(&mut self, r: Rect, x: u16, w: u16, what: Do) {
+        self.hits.push((Rect::new(r.x + x, r.y, w, 1), what));
+    }
+
+    fn everything(&mut self, f: &mut Frame, r: Rect) {
+        let t = self.theme;
+        let n = self.shown().len();
+        if n == 0 {
+            return self.nothing(f, r);
+        }
+        let columns = ((r.width + GAP) / (CARD_W + GAP)).max(1);
+        let rows = ((r.height + GAP) / (CARD_H + GAP)).max(1);
+        let w = (r.width + GAP) / columns - GAP;
+        let h = ((r.height + GAP) / rows - GAP).min(CARD_H + 7);
+        self.columns = columns as usize;
+        self.per_page = (columns * rows) as usize;
+        let page = self.index().unwrap_or(0) / self.per_page;
+        let start = page * self.per_page;
+        let cards: Vec<Item> = self
+            .shown()
+            .into_iter()
+            .skip(start)
+            .take(self.per_page)
+            .cloned()
+            .collect();
+        for (at, i) in cards.iter().enumerate() {
+            let (c, l) = (at as u16 % columns, at as u16 / columns);
+            let area = Rect::new(r.x + c * (w + GAP), r.y + l * (h + GAP), w, h);
+            self.card(f, area, i);
+            self.hits.push((area, Do::Open(i.key.clone())));
+        }
+        let pages = n.div_ceil(self.per_page);
+        if pages > 1 {
+            let text = format!("Page {} of {pages}", page + 1);
+            let y = r.y + r.height + 1;
+            let x = (r.x + r.width).saturating_sub(text.len() as u16);
+            if x > r.x + 60 {
+                let area = Rect::new(x, y, text.len() as u16, 1);
+                f.render_widget(Span::from(text).fg(t.muted), area);
+            }
+        }
+    }
+
+    fn nothing(&mut self, f: &mut Frame, r: Rect) {
+        let t = self.theme;
+        let lines = if !self.ready {
+            vec![Line::from("Looking for what is running.")]
+        } else if !self.search.is_empty() {
+            vec![
+                Line::from("Nothing running matches that."),
+                Line::from("Press Esc to clear the search.").fg(t.muted),
+            ]
+        } else {
+            vec![
+                Line::from("Nothing is running yet.").bold(),
+                Line::default(),
+                Line::from("Start something, and it shows up here on its own.").fg(t.muted),
+                Line::from(vec![
+                    Span::from("To see its progress too, start it with ").fg(t.muted),
+                    Span::from("termi run npm install").bold(),
+                ]),
+            ]
+        };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), r);
+    }
+
+    fn badge(&self, i: &Item, now: u64) -> Span<'static> {
+        const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let t = self.theme;
+        if self.stopping.contains_key(&i.key) {
+            return Span::from("Stopping").fg(t.muted);
+        }
+        let st = view::state(i, now);
+        match st {
+            State::Working if !t.plain => {
+                Span::from(SPIN[self.frame as usize % SPIN.len()]).fg(t.accent)
+            }
+            State::Running if !t.plain => Span::from("●"),
+            State::Done if !t.plain => Span::from("✓").fg(t.muted),
+            State::Asks | State::Failed => Span::from(format!(" {} ", st.word()))
+                .bg(t.accent)
+                .fg(t.ink),
+            _ => Span::from(st.word()).fg(t.muted),
+        }
+    }
+
+    fn card(&self, f: &mut Frame, r: Rect, i: &Item) {
+        let t = self.theme;
+        let now = job::now();
+        let chosen = self.selected.as_deref() == Some(i.key.as_str());
+        f.render_widget(
+            Block::new().style(t.on(if chosen { t.key } else { t.card })),
+            r,
+        );
+        let roomy = r.height >= 12;
+        let pad = u16::from(roomy);
+        let inner = Rect::new(r.x + 2, r.y + pad, r.width - 4, r.height - 2 * pad);
+        let badge = self.badge(i, now);
+        let w = (inner.width as usize).saturating_sub(badge.width() + 1);
+        let mark = if chosen && t.plain { "> " } else { "" };
+        put(
+            f,
+            inner,
+            0,
+            Span::from(cut(&format!("{mark}{}", i.name), w)).bold(),
+        );
+        put(f, inner, inner.width - badge.width() as u16, badge);
+        let group = i.project.clone().unwrap_or_else(|| {
+            i.folder
+                .as_deref()
+                .map_or_else(|| "No project".into(), view::tidy_path)
+        });
+        let line = |y: u16| Rect::new(inner.x, inner.y + y, inner.width, 1);
+        put(
+            f,
+            line(1),
+            0,
+            Span::from(cut(&group, inner.width as usize)).fg(t.muted),
+        );
+        let bottom = inner.height - 1;
+        let gap = 1 + pad;
+        if bottom > gap + 1 {
+            let area = Rect::new(
+                inner.x,
+                inner.y + gap + 1,
+                inner.width,
+                bottom - gap - 1 - pad,
+            );
+            self.picture(f, area, i, now);
+        }
+        let side = view::side(i, now);
+        let what = cut(
+            &format!("{}, by {}", i.kind.words(), i.by),
+            (inner.width as usize).saturating_sub(side.len() + 1),
+        );
+        let what = if i.by == "Not known" {
+            i.kind.words().to_string()
+        } else {
+            what
+        };
+        put(f, line(bottom), 0, Span::from(what).fg(t.muted));
+        put(
+            f,
+            line(bottom),
+            inner.width - side.len() as u16,
+            Span::from(side),
+        );
+    }
+
+    /// Draws an item in its form and returns how to read it.
+    fn picture(&self, f: &mut Frame, r: Rect, i: &Item, now: u64) -> String {
+        let t = self.theme;
+        let form = view::form(i, &self.config);
+        if form == Form::Log {
+            return self.log(f, r, i);
+        }
+        let history: Vec<f32> = self
+            .history
+            .get(&i.key)
+            .map(|h| h.iter().copied().collect())
+            .unwrap_or_default();
+        let facts = view::facts(i, &history, now);
+        let mut g = Grid::new(r.width as usize, r.height as usize);
+        let mut note = forms::draw(form, &mut g, &facts, self.frame);
+        if let Some(mut m) = view::mood(i, now) {
+            if !self.config.movement {
+                if let forms::Mood::Done(_, age) = &mut m {
+                    *age = 99.0;
+                }
+            }
+            forms::apply(&m, &mut g, self.frame);
+            note = m.note().into();
+        }
+        let buf = f.buffer_mut();
+        for y in 0..g.rows() {
+            for x in 0..g.cols() {
+                let c = if t.plain {
+                    g.plain_cell(x, y)
+                } else {
+                    g.cell(x, y)
+                };
+                if c.ch != ' ' {
+                    buf[(r.x + x as u16, r.y + y as u16)]
+                        .set_char(c.ch)
+                        .set_fg(t.level(c.level));
+                }
+            }
+        }
+        note
+    }
+
+    fn log(&self, f: &mut Frame, r: Rect, i: &Item) -> String {
+        let t = self.theme;
+        let Some(j) = &i.job else {
+            let text = vec![
+                Line::from("Its output goes to another window, so termi can’t read it."),
+                Line::default(),
+                Line::from("Next time, start it with").fg(t.muted),
+                Line::from("termi run, then the command").bold(),
+            ];
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), r);
+            return "Output not available.".into();
+        };
+        let from = j.tail.len().saturating_sub(r.height as usize);
+        let lines: Vec<Line> = j.tail[from..]
+            .iter()
+            .map(|l| Line::from(cut(l, r.width as usize)))
+            .collect();
+        f.render_widget(Paragraph::new(lines), r);
+        if j.failed() {
+            "The last lines it printed.".into()
+        } else {
+            "Latest output.".into()
+        }
+    }
+
+    fn close(&mut self, f: &mut Frame, r: Rect) {
+        let t = self.theme;
+        let now = job::now();
+        let Some(i) = self.current().cloned() else {
+            return;
+        };
+        let wide = r.width >= 86;
+        let left = if wide {
+            Rect::new(r.x, r.y, (r.width - 1) * 62 / 100, r.height)
+        } else {
+            Rect::new(
+                r.x,
+                r.y,
+                r.width,
+                (r.height * 55 / 100).max(6).min(r.height),
+            )
+        };
+        f.render_widget(Block::new().style(t.on(t.card)), left);
+        let pad = u16::from(left.height >= 14);
+        let inner = Rect::new(
+            left.x + 3,
+            left.y + pad,
+            left.width - 6,
+            left.height - 2 * pad,
+        );
+        let form = view::form(&i, &self.config);
+        put(f, inner, 0, Span::from(view::caption(&i, form)).bold());
+        let word = if self.stopping.contains_key(&i.key) {
+            Span::from("Stopping").fg(t.muted)
+        } else {
+            let st = view::state(&i, now);
+            let hot = matches!(st, State::Asks | State::Failed | State::Working);
+            Span::from(st.word()).fg(if hot { t.accent } else { t.muted })
+        };
+        put(f, inner, inner.width - word.width() as u16, word);
+        let gap = 1 + pad;
+        if inner.height > gap * 2 + 1 {
+            let area = Rect::new(inner.x, inner.y + gap, inner.width, inner.height - 2 * gap);
+            let note = self.picture(f, area, &i, now);
+            let line = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+            put(
+                f,
+                line,
+                0,
+                Span::from(cut(&note, inner.width as usize)).fg(t.muted),
+            );
+        }
+        let right = if wide {
+            let x = left.x + left.width + 2;
+            Rect::new(x, r.y + 1, (r.x + r.width).saturating_sub(x), r.height - 1)
+        } else {
+            let y = left.y + left.height;
+            Rect::new(r.x + 1, y, r.width - 2, (r.y + r.height).saturating_sub(y))
+        };
+        self.about(f, right, &i, form, now, wide);
+    }
+
+    fn about(&mut self, f: &mut Frame, r: Rect, i: &Item, form: Form, now: u64, wide: bool) {
+        let t = self.theme;
+        let mut at = Down { r, y: 0 };
+        at.text(f, Line::from(i.name.clone()).bold());
+        at.text(f, Line::from(view::say(i, now)));
+        at.y += 1;
+        if let Some(c) = self.confirm.as_ref().filter(|c| c.key == i.key) {
+            let others = i.members.len() - 1;
+            let mut text = if c.force {
+                format!(
+                    "{} did not stop when asked. Force it to stop? It cannot save its work first.",
+                    i.name
+                )
+            } else {
+                format!("Stop {}?", i.name)
+            };
+            if others > 0 {
+                let s = if others == 1 { "" } else { "es" };
+                text += &format!(" Its {others} helper process{s} will stop too.");
+            }
+            if let (Some(p), false) = (i.ports.first(), c.force) {
+                text += &format!(" localhost:{} will stop answering.", p.number);
+            }
+            at.text(f, Line::from(text).bold());
+            at.y += 1;
+            if let Some(row) = at.row() {
+                put(f, row, 0, Span::from(" Stop it ").bg(t.accent).fg(t.ink));
+                put(f, row, 11, Span::from(" Keep it ").bg(t.key));
+                self.hit(row, 0, 9, Do::Stop);
+                self.hit(row, 11, 9, Do::Keep);
+            }
+            return;
+        }
+        if wide {
+            at.text(f, Line::from("Show as").fg(t.muted));
+            for v in view::views(i) {
+                let Some(row) = at.row() else { return };
+                let on = v == form;
+                let mark = if on && t.plain { ">" } else { " " };
+                let text = cut(
+                    &format!("{mark}{:<9}{}", v.name(), v.about()),
+                    row.width as usize,
+                );
+                let style = if on { t.on(t.key).bold() } else { Style::new() };
+                f.render_widget(
+                    Span::styled(format!("{text:<w$}", w = row.width as usize), style),
+                    row,
+                );
+                self.hit(row, 0, row.width, Do::Show(v));
+            }
+            at.y += 1;
+        }
+        for (k, v) in view::details(i, now) {
+            let Some(row) = at.row() else { return };
+            put(f, row, 0, Span::from(k).fg(t.muted));
+            let w = (row.width as usize).saturating_sub(14);
+            put(f, row, 14, Span::from(cut_start(&v, w)));
+        }
+    }
+}
+
+/// Places text from the top down until the space is used up.
+struct Down {
+    r: Rect,
+    y: u16,
+}
+
+impl Down {
+    fn row(&mut self) -> Option<Rect> {
+        let r = (self.y < self.r.height)
+            .then(|| Rect::new(self.r.x, self.r.y + self.y, self.r.width, 1));
+        self.y += 1;
+        r
+    }
+
+    fn text(&mut self, f: &mut Frame, line: Line) {
+        let p = Paragraph::new(line).wrap(Wrap { trim: true });
+        let need = p.line_count(self.r.width) as u16;
+        let h = need.min(self.r.height.saturating_sub(self.y));
+        if h > 0 {
+            f.render_widget(p, Rect::new(self.r.x, self.r.y + self.y, self.r.width, h));
+        }
+        self.y += need;
+    }
+}
+
+fn put(f: &mut Frame, r: Rect, x: u16, s: Span) {
+    if x < r.width && r.height > 0 {
+        let w = (s.width() as u16).min(r.width - x);
+        f.render_widget(s, Rect::new(r.x + x, r.y, w, 1));
+    }
+}
+
+fn cut(s: &str, w: usize) -> String {
+    if s.chars().count() <= w {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(w.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Keeps the end, which is the part of a path that matters.
+fn cut_start(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w {
+        return s.to_string();
+    }
+    let end: String = s.chars().skip(n - w.saturating_sub(1)).collect();
+    format!("…{end}")
+}
+
+fn watch_processes() -> Receiver<Vec<Item>> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let mut scanner = Scanner::default();
+        let mut wait = Duration::from_millis(250);
+        while tx.send(scanner.scan()).is_ok() {
+            // CPU use needs two readings, so the second one comes quickly.
+            thread::sleep(wait);
+            wait = Duration::from_secs(1);
+        }
+    });
+    rx
+}
+
+fn settings_changed_at() -> Option<SystemTime> {
+    std::fs::metadata(Config::path()).ok()?.modified().ok()
+}
+
+/// Shows the screen until the user leaves.
+pub fn show() -> io::Result<()> {
+    let mut terminal = ratatui::try_init()?;
+    let _ = execute!(io::stdout(), EnableMouseCapture, EnableFocusChange);
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableFocusChange);
+        before(p);
+    }));
+    let result = watch(&mut terminal);
+    let _ = execute!(io::stdout(), DisableMouseCapture, DisableFocusChange);
+    ratatui::restore();
+    result
+}
+
+fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+    let mut app = App::new(Config::load());
+    let mut settings = settings_changed_at();
+    let mut checked = Instant::now();
+    let found = watch_processes();
+    let mut seen = true;
+    let mut last = Instant::now();
+    let mut dirty = true;
+    while !app.quit {
+        if dirty {
+            terminal.draw(|f| app.draw(f))?;
+            dirty = false;
+        }
+        // Out of sight, one picture a second is enough.
+        let pace = if seen && app.config.movement {
+            FRAME
+        } else {
+            Duration::from_secs(1)
+        };
+        if event::poll(pace.saturating_sub(last.elapsed()))? {
+            let e = event::read()?;
+            match e {
+                Event::FocusGained => seen = true,
+                Event::FocusLost => seen = false,
+                _ => app.event(&e),
+            }
+            dirty = true;
+        }
+        if last.elapsed() >= pace {
+            last = Instant::now();
+            if app.config.movement {
+                app.frame += 1.0;
+            }
+            dirty = true;
+        }
+        while let Ok(items) = found.try_recv() {
+            app.update(items);
+            dirty = true;
+        }
+        if checked.elapsed() > Duration::from_secs(1) {
+            checked = Instant::now();
+            let at = settings_changed_at();
+            if at != settings {
+                settings = at;
+                match Config::load() {
+                    Ok(c) => {
+                        app.theme = Theme::new(&c);
+                        app.config = c;
+                        app.problem = None;
+                    }
+                    Err(e) => app.problem = Some(e),
+                }
+                dirty = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{forms::Progress, job::Job, view::tests::item};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn app(n: usize) -> App {
+        let mut a = App::new(Ok(Config::default()));
+        // Never write the settings of whoever runs the tests.
+        a.problem = Some("test".into());
+        a.update(
+            (0..n)
+                .map(|k| {
+                    let mut i = item((k == 0).then(|| Job {
+                        started: job::now() - 60,
+                        last_output: job::now(),
+                        progress: Some(Progress::Count {
+                            done: 40.0,
+                            total: 90.0,
+                            unit: "packages".into(),
+                        }),
+                        ..Job::default()
+                    }));
+                    i.key = k.to_string();
+                    i.name = format!("thing {k}");
+                    i
+                })
+                .collect(),
+        );
+        a
+    }
+
+    fn text(a: &mut App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        t.backend().to_string()
+    }
+
+    fn press(a: &mut App, code: KeyCode) {
+        a.event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn it_draws_at_every_window_size() {
+        for w in (1..220).step_by(13) {
+            for h in (1..70).step_by(5) {
+                for n in [0, 1, 30] {
+                    let mut a = app(n);
+                    text(&mut a, w, h);
+                    press(&mut a, KeyCode::Enter);
+                    text(&mut a, w, h);
+                    press(&mut a, KeyCode::Char('s'));
+                    text(&mut a, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pages_wrap_around() {
+        let mut a = app(10);
+        assert!(text(&mut a, 132, 40).contains("Page 1 of 2"));
+        press(&mut a, KeyCode::Char('n'));
+        assert!(text(&mut a, 132, 40).contains("thing 9"));
+        press(&mut a, KeyCode::Char('n'));
+        assert!(text(&mut a, 132, 40).contains("thing 0"));
+    }
+
+    #[test]
+    fn a_click_opens_a_card_and_v_changes_its_view() {
+        let mut a = app(3);
+        text(&mut a, 132, 40);
+        a.event(&Event::Mouse(event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(text(&mut a, 132, 40).contains("40 of 90 packages"));
+        press(&mut a, KeyCode::Char('v'));
+        assert!(text(&mut a, 132, 40).contains("from the centre out"));
+    }
+
+    #[test]
+    fn stop_always_asks_first() {
+        let mut a = app(2);
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('s'));
+        assert!(text(&mut a, 132, 40).contains("Stop thing 0?"));
+        assert!(a.stopping.is_empty());
+        press(&mut a, KeyCode::Char('n'));
+        assert!(a.confirm.is_none() && a.stopping.is_empty());
+    }
+
+    #[test]
+    fn search_narrows_the_grid() {
+        let mut a = app(12);
+        for c in ['/', '1', '1'] {
+            press(&mut a, KeyCode::Char(c));
+        }
+        let shown = text(&mut a, 132, 40);
+        assert!(shown.contains("thing 11") && !shown.contains("thing 2"));
+        press(&mut a, KeyCode::Enter);
+        assert!(a.focus);
+    }
+
+    #[test]
+    fn leaving_the_view_of_something_that_ended_is_explained() {
+        let mut a = app(1);
+        press(&mut a, KeyCode::Enter);
+        a.update(Vec::new());
+        assert!(!a.focus);
+        assert!(text(&mut a, 132, 40).contains("thing 0 has ended."));
+    }
+}
