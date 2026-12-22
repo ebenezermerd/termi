@@ -4,5 +4,7 @@ pub mod config;
 pub mod forms;
 pub mod grid;
 pub mod job;
+pub mod known;
+pub mod procs;
 pub mod progress;
 pub mod run;
