@@ -30,7 +30,9 @@ impl Place {
 
     fn job(&self) -> Job {
         let dir = self.0.join("termi/jobs");
-        let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        let mut files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+        let file = files.find(|f| f.extension().is_some_and(|e| e == "json"));
+        let file = file.unwrap();
         serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
     }
 }
@@ -189,4 +191,30 @@ fn a_script_that_says_nothing_still_shows_where_its_file_is() {
     assert_eq!(landed.len(), 1, "{landed:?}");
     assert_eq!(landed[0].path, out.join("m.gguf"));
     assert_eq!(landed[0].size, Some(900_000));
+}
+
+#[test]
+fn a_program_that_fills_the_window_is_shown_and_then_forgotten() {
+    let place = Place::new("screen");
+    let pty = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize {
+            rows: 10,
+            cols: 40,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut c = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_termi"));
+    for (k, v) in place.command(&[]).get_envs() {
+        c.env(k, v.unwrap_or_default());
+    }
+    let script = "printf '\\033[?1049h\\033[2;3Hhello there'; sleep 2; printf '\\033[?1049l'";
+    c.args(["run", "sh", "-c", script]);
+    let mut child = pty.slave.spawn_command(c).unwrap();
+    let mut out = pty.master.try_clone_reader().unwrap();
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+    std::thread::sleep(std::time::Duration::from_millis(1400));
+    assert_eq!(place.job().signs.screen[1], "  hello there");
+    child.wait().unwrap();
+    assert!(place.job().signs.screen.is_empty());
 }

@@ -1,6 +1,6 @@
 //! The record that `termi run` keeps for each job, and that the screen reads.
 
-use crate::{config::state_dir, forms::Progress, landed::Place, question};
+use crate::{config::state_dir, forms::Progress, landed::Place, question, signs::Signs};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -48,12 +48,19 @@ pub struct Job {
     pub last_output: u64,
     /// Where its files are.
     pub landed: Vec<Place>,
+    pub signs: Signs,
 }
 
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 pub fn dir() -> PathBuf {

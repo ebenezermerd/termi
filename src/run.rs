@@ -2,7 +2,7 @@
 
 use crate::{
     job::{self, Job, TAIL},
-    known,
+    known::{self, Kind},
     landed::{self, Trail},
     procs,
     progress::{self, Lines, Output},
@@ -90,6 +90,9 @@ fn guarded<T>(act: impl FnOnce() -> T) -> Option<T> {
     result
 }
 
+/// Output after this much silence is a new burst of work.
+const SILENCE: Duration = Duration::from_secs(2);
+
 struct Recorder {
     job: Job,
     lines: [Lines; 2],
@@ -101,6 +104,8 @@ struct Recorder {
     answered: bool,
     sending: Option<Sending>,
     trail: Option<Trail>,
+    /// Whether it runs until stopped and starts over when files change.
+    watches: bool,
     /// When the places on the trail were last checked.
     checked: Instant,
     dirty: bool,
@@ -110,6 +115,9 @@ struct Recorder {
 
 impl Recorder {
     fn output(&mut self, stream: usize, data: &[u8]) {
+        if self.job.last_output > self.job.started && self.heard.elapsed() > SILENCE {
+            self.job.signs.wake(job::now_ms(), self.watches);
+        }
         self.on_screen(|s| s.process(data));
         self.answered = false;
         for o in self.lines[stream].feed(data) {
@@ -121,6 +129,7 @@ impl Recorder {
                 continue;
             }
             self.progress(&text);
+            self.job.signs.read(&text, !redraw);
             if let Some(t) = &mut self.trail {
                 t.read(&text);
             }
@@ -158,6 +167,16 @@ impl Recorder {
                 self.screen = Some(screen);
             }
         }
+    }
+
+    /// What a program that fills its window shows, and nothing for any other.
+    fn full_screen(&self) -> Vec<String> {
+        let screen = self.screen.as_ref().map(|s| s.screen());
+        let Some(s) = screen.filter(|s| s.alternate_screen()) else {
+            return Vec::new();
+        };
+        let rows = s.rows(0, s.size().1.get());
+        rows.map(|r| r.trim_end().to_string()).collect()
     }
 
     /// The rows of the screen, and the one with the cursor.
@@ -366,6 +385,7 @@ impl Recorder {
     }
 
     fn save(&mut self) {
+        self.job.signs.screen = self.full_screen();
         // A full disk must never stop the user's command.
         let _ = self.job.save();
         self.dirty = false;
@@ -377,6 +397,7 @@ impl Recorder {
             let rest = self.lines[i].partial();
             if !rest.is_empty() {
                 self.progress(&rest);
+                self.job.signs.read(&rest, true);
                 if let Some(t) = &mut self.trail {
                     t.read(&rest);
                 }
@@ -388,6 +409,7 @@ impl Recorder {
         self.job.listens = false;
         self.job.ended = Some(job::now());
         self.job.exit = Some(code);
+        self.screen = None;
         self.save();
     }
 }
@@ -433,12 +455,14 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
         answered: false,
         sending: None,
         trail: None,
+        watches: false,
         checked: Instant::now(),
         dirty: true,
         saved: Instant::now(),
         heard: Instant::now(),
     };
     let kind = known::describe(&rec.job.command, Some(&rec.job.folder)).1;
+    rec.watches = kind == Kind::Watcher;
     if landed::matters(kind) {
         let j = &rec.job;
         rec.trail = Some(Trail::new(&j.command, kind, &j.folder, j.started));
