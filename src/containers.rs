@@ -488,6 +488,31 @@ pub fn stop(id: &str, force: bool) -> io::Result<()> {
     ask(&socket, "POST", &path, Duration::from_secs(30)).map(|_| ())
 }
 
+pub fn start(id: &str) -> io::Result<()> {
+    let socket = sockets()
+        .into_iter()
+        .find(|s| UnixStream::connect(s).is_ok())
+        .ok_or_else(|| io::Error::other("Docker is not running"))?;
+    let path = format!("/containers/{id}/start");
+    ask(&socket, "POST", &path, Duration::from_secs(30)).map(|_| ())
+}
+
+/// Puts what others need first.
+pub fn in_order(mut left: Vec<Container>) -> Vec<Container> {
+    let mut all = Vec::new();
+    while !left.is_empty() {
+        let ready = |c: &Container| {
+            !left
+                .iter()
+                .any(|o| o.id != c.id && o.service.as_ref().is_some_and(|s| c.needs.contains(s)))
+        };
+        // Two that need each other can start in any order.
+        let next = left.iter().position(ready).unwrap_or(0);
+        all.push(left.remove(next));
+    }
+    all
+}
+
 #[derive(Default)]
 struct Shared {
     found: Vec<Container>,
@@ -548,6 +573,20 @@ impl Watcher {
             if let Err(e) = stop(&id, force) {
                 let text = format!("{name} could not be stopped: {e}");
                 shared.lock().problems.push(text);
+            }
+        });
+    }
+
+    /// Starts containers again, each one after those it needs.
+    pub fn start_again(&self, all: Vec<Container>) {
+        let shared = self.clone();
+        thread::spawn(move || {
+            for c in in_order(all) {
+                if let Err(e) = start(&c.id) {
+                    let text = format!("{} could not be started: {e}", c.name);
+                    shared.lock().problems.push(text);
+                    break;
+                }
             }
         });
     }
@@ -714,5 +753,25 @@ pub mod tests {
         // 50 ms of work in at least 100 ms.
         assert!(c.cpu > 1.0 && c.cpu <= 50.5, "{}", c.cpu);
         assert_eq!(c.memory, 200);
+    }
+
+    #[test]
+    fn containers_start_after_what_they_need() {
+        let make = |name: &str, needs: &[&str]| {
+            let mut c = listed("running", "Up 2 hours").unwrap();
+            c.id = name.into();
+            c.service = Some(name.into());
+            c.needs = needs.iter().map(|n| n.to_string()).collect();
+            c
+        };
+        let all = vec![
+            make("web", &["api"]),
+            make("api", &["db", "gone"]),
+            make("db", &[]),
+        ];
+        let order: Vec<String> = in_order(all).into_iter().map(|c| c.id).collect();
+        assert_eq!(order, ["db", "api", "web"]);
+        let round = vec![make("a", &["b"]), make("b", &["a"])];
+        assert_eq!(in_order(round).len(), 2);
     }
 }

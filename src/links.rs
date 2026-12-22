@@ -1,6 +1,6 @@
 //! Finds which programs use each other, from the connections that are open now.
 
-use crate::procs::Item;
+use crate::{known::Kind, procs::Item};
 use std::process::{Command, Stdio};
 
 /// A process and the port on this computer that it is connected to.
@@ -8,6 +8,7 @@ pub type Link = (u32, u16);
 
 /// Reads the open connections within this computer. `None` when they cannot be read.
 pub fn read() -> Option<Vec<Link>> {
+    // It ends with an error when there is nothing to list, so only a missing tool counts.
     let out = Command::new("lsof")
         .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpn"])
         .stdin(Stdio::null())
@@ -60,28 +61,37 @@ pub fn between(items: &[Item], links: &[Link]) -> Vec<(usize, usize)> {
     all
 }
 
-/// What belongs together with `item`: its project, or all that an AI tool started.
+/// Whether this tool started that program. Several copies of one tool can be open.
+pub fn started(tool: &Item, i: &Item) -> bool {
+    tool.kind == Kind::Assistant
+        && i.starter
+            .is_some_and(|p| tool.members.iter().any(|m| m.0 == p))
+}
+
+/// What belongs together with `item`: its project, or all that this very AI tool started.
 pub fn family<'a>(items: &'a [Item], item: &Item) -> Vec<&'a Item> {
-    use crate::known::Kind::Assistant;
-    let same = |i: &&Item| {
-        i.key == item.key
-            || match (&item.project, item.kind) {
-                (_, Assistant) => i.by == item.name,
-                (Some(p), _) => i.project.as_ref() == Some(p) && i.kind != Assistant,
-                (None, _) => false,
-            }
+    let same = |i: &Item| {
+        if item.kind == Kind::Assistant {
+            return started(item, i);
+        }
+        if i.kind == Kind::Assistant {
+            return false;
+        }
+        match (&item.container, &i.container) {
+            (Some(a), Some(b)) => a.project.is_some() && a.project == b.project,
+            _ => item.root.is_some() && item.root == i.root,
+        }
     };
     items
         .iter()
-        .filter(|i| i.running() || i.key == item.key)
-        .filter(same)
+        .filter(|i| i.key == item.key || (i.running() && same(i)))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{known::Kind, procs::Port, view::tests::item};
+    use crate::{procs::Port, view::tests::item};
 
     #[test]
     fn only_connections_within_this_computer_count() {
@@ -107,19 +117,24 @@ mod tests {
 
     #[test]
     fn families_follow_the_project_or_the_tool() {
-        let mut all: Vec<Item> = (0..4).map(|_| item(None)).collect();
+        let mut all: Vec<Item> = (0..5).map(|_| item(None)).collect();
         for (n, i) in all.iter_mut().enumerate() {
             i.key = n.to_string();
-            i.by = "zsh".into();
+            i.members = vec![(10 + n as u32, 1)];
         }
-        all[2].project = Some("docs".into());
-        all[2].by = "Claude Code".into();
-        all[3].kind = Kind::Assistant;
-        all[3].name = "Claude Code".into();
+        // Two repositories with one name are not one project.
+        all[2].root = Some("/other/shop".into());
+        all[2].starter = Some(13);
+        for n in [3, 4] {
+            all[n].kind = Kind::Assistant;
+            all[n].name = "Claude Code".into();
+        }
+        all[1].starter = Some(14);
         let keys =
             |i: &Item| -> Vec<String> { family(&all, i).iter().map(|i| i.key.clone()).collect() };
         assert_eq!(keys(&all[0]), ["0", "1"]);
         assert_eq!(keys(&all[2]), ["2"]);
         assert_eq!(keys(&all[3]), ["2", "3"]);
+        assert_eq!(keys(&all[4]), ["1", "4"]);
     }
 }
