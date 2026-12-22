@@ -58,6 +58,8 @@ enum Do {
     /// Starts typing an answer.
     Words,
     SendWords,
+    /// Presses Return only, which takes the default.
+    Default,
 }
 
 struct Confirm {
@@ -92,10 +94,10 @@ pub struct App {
     docker: Watcher,
     /// Containers whose output is in the picture being drawn.
     reading: HashSet<String>,
-    /// The answer being typed.
-    words: Option<String>,
-    /// The question that was just answered, by item.
-    sent: Option<(String, String)>,
+    /// The answer being typed, and the number of its question.
+    words: Option<(u64, String)>,
+    /// The question that was just answered: its item and its number.
+    sent: Option<(String, u64)>,
     results: (Sender<Outcome>, Receiver<Outcome>),
 }
 
@@ -160,9 +162,8 @@ impl App {
         }
         self.items = items;
         self.ready = true;
-        if self.asking().is_none() {
-            self.words = None;
-        }
+        let open = self.asking().map(|j| j.asked);
+        self.words = self.words.take().filter(|w| Some(w.0) == open);
     }
 
     fn item(&self, key: &str) -> Option<&Item> {
@@ -177,24 +178,25 @@ impl App {
     fn asking(&self) -> Option<&job::Job> {
         let i = self.current().filter(|_| self.focus)?;
         let j = i.job.as_ref().filter(|j| j.ended.is_none())?;
-        let q = j.question.as_ref().filter(|_| j.answerable())?;
+        let waits = j.question.is_some() && j.answerable();
         let done = self.sent.as_ref();
-        (!done.is_some_and(|(k, s)| *k == i.key && s == q)).then_some(j)
+        let done = done.is_some_and(|(k, n)| *k == i.key && *n == j.asked);
+        (waits && !done).then_some(j)
     }
 
     fn answer(&mut self, reply: Reply) {
         let Some(j) = self.asking() else { return };
-        let (id, question) = (j.id.clone(), j.question.clone().unwrap_or_default());
+        let (id, asked) = (j.id.clone(), j.asked);
         let said = match &reply {
             Reply::Choice(s) => format!("You answered {s}."),
             Reply::Text(s) if s.is_empty() => "You pressed Return.".into(),
             Reply::Text(s) => format!("You answered {s}."),
         };
-        self.sent = self.selected.clone().map(|k| (k, question.clone()));
+        self.sent = self.selected.clone().map(|k| (k, asked));
         self.words = None;
         let tell = self.results.0.clone();
         thread::spawn(move || {
-            let done = question::send(&id, &Answer { question, reply });
+            let done = question::send(&id, &Answer { asked, reply });
             let _ = tell.send(done.map(|()| said));
         });
     }
@@ -206,14 +208,6 @@ impl App {
                 self.sent = None;
             }
             self.say(r.unwrap_or_else(|e| e));
-        }
-        // The same question can come again, once the first one is gone.
-        let open = self.sent.as_ref().is_some_and(|(k, q)| {
-            let job = self.item(k).and_then(|i| i.job.as_ref());
-            job.is_some_and(|j| j.question.as_ref() == Some(q))
-        });
-        if !open {
-            self.sent = None;
         }
     }
 
@@ -336,12 +330,17 @@ impl App {
                 }
             }
             Do::Words => {
+                let open = self.asking().filter(|j| j.typing).map(|j| j.asked);
+                self.words = open.map(|n| (n, String::new()));
+            }
+            Do::Default => {
                 if self.asking().is_some_and(|j| j.typing) {
-                    self.words = Some(String::new());
+                    self.answer(Reply::Text(String::new()));
                 }
             }
             Do::SendWords => {
-                if let Some(text) = self.words.take() {
+                // Return on its own could accept something nobody read.
+                if let Some((_, text)) = self.words.take_if(|w| !w.1.is_empty()) {
                     self.answer(Reply::Text(text));
                 }
             }
@@ -399,7 +398,7 @@ impl App {
             }
             return;
         }
-        if let Some(words) = &mut self.words {
+        if let Some((_, words)) = &mut self.words {
             match k.code {
                 KeyCode::Esc => self.words = None,
                 KeyCode::Enter => self.act(Do::SendWords),
@@ -446,6 +445,7 @@ impl App {
             }
             (KeyCode::Char(c @ '1'..='9'), true) => self.act(Do::Answer(c as usize - '1' as usize)),
             (KeyCode::Enter, true) => self.act(Do::Words),
+            (KeyCode::Char('d'), true) => self.act(Do::Default),
             (KeyCode::Char('s'), true) => self.act(Do::AskStop),
             (KeyCode::Char('o'), true) => self.act(Do::Folder),
             (KeyCode::Char('w'), true) => self.act(Do::Browser),
@@ -1043,11 +1043,18 @@ impl App {
             let Some(row) = at.row() else { return };
             let w = row.width as usize;
             let text = match &self.words {
-                Some(s) => format!(" {}▏", cut_start(s, w.saturating_sub(2))),
-                None => " Type an answer".into(),
+                Some((_, s)) => format!(" {}▏", cut_start(s, w.saturating_sub(2))),
+                None => " Enter  Type an answer".into(),
             };
             put(f, row, 0, Span::from(format!("{text:<w$}")).bg(t.key));
             self.hit(row, 0, row.width, Do::Words);
+            if self.words.is_none() && j.choices.is_empty() {
+                at.y += u16::from(at.r.height > at.y + 5);
+                let Some(row) = at.row() else { return };
+                let text = " d  Leave it as it is, and go on";
+                put(f, row, 0, Span::from(format!("{text:<w$}")).bg(t.key));
+                self.hit(row, 0, row.width, Do::Default);
+            }
         }
         at.y += 1;
         let how = "Your answer is typed into the program for you.";
@@ -1323,6 +1330,7 @@ mod tests {
             typing,
             secret,
             listens: true,
+            asked: 7,
             ..Job::default()
         }))]);
         press(&mut a, KeyCode::Enter);
@@ -1338,7 +1346,7 @@ mod tests {
         press(&mut a, KeyCode::Char('9'));
         assert!(a.sent.is_none());
         press(&mut a, KeyCode::Char('2'));
-        assert_eq!(a.sent.as_ref().unwrap().1, "Which template?");
+        assert_eq!(a.sent.as_ref().unwrap().1, 7);
         // A second press must not answer again.
         assert!(a.asking().is_none());
     }
@@ -1347,6 +1355,9 @@ mod tests {
     fn words_can_be_typed_without_triggering_keys() {
         let mut a = asking(&[], true, false);
         press(&mut a, KeyCode::Enter);
+        // Return again sends nothing, so holding it down is harmless.
+        press(&mut a, KeyCode::Enter);
+        assert!(a.sent.is_none() && a.words.is_some());
         for c in "quit".chars() {
             press(&mut a, KeyCode::Char(c));
         }

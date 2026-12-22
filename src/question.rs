@@ -46,8 +46,8 @@ pub struct Choice {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
-    /// The question the user saw. A late answer must not reach the next question.
-    pub question: String,
+    /// The question the user saw, by its number. A late answer must not reach the next one.
+    pub asked: u64,
     pub reply: Reply,
 }
 
@@ -71,7 +71,7 @@ static PICKS_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"(?i)pass\s?(word|phrase|code)|secret|\btoken\b|\bpin\b|\botp\b|\bcvv\b|(api|access|private) key|credential|(verification|security|one.?time|2fa|auth\w*) code",
+        r"(?i)pass\s?(word|phrase|code)|secret|\btoken\b|\bpin\b|\botp\b|\bcvv\b|(api|access|private) key|credential|\bcodes?\b|\b(mfa|2fa|recovery|hidden)\b|seed phrase",
     )
 });
 static KEY_HINT: LazyLock<Regex> =
@@ -176,6 +176,8 @@ fn menu(rows: &[String]) -> Option<(Question, usize)> {
 fn moved_on(after: &[String]) -> bool {
     after
         .iter()
+        // A framed row still belongs to the question.
+        .filter(|r| !r.trim_start().starts_with(['│', '┃']))
         .map(|r| unframed(r))
         .any(|r| r.chars().any(char::is_alphanumeric) && !r.starts_with(['(', '└', '╰', '↑']))
 }
@@ -205,6 +207,16 @@ fn numbered(rows: &[String]) -> Vec<Choice> {
         }
     }
     found
+}
+
+/// The part of a question that stays when a hint or a default is replaced by typing.
+pub fn stem(text: &str) -> &str {
+    let stem = text.split(['(', '[', ':', '?']).next().unwrap_or("").trim();
+    if stem.is_empty() {
+        text
+    } else {
+        stem
+    }
 }
 
 /// Finds what is being asked on a terminal's screen. `hidden` means that typing is not shown.
@@ -391,6 +403,12 @@ mod tests {
     }
 
     #[test]
+    fn framed_text_prompts_ask_too() {
+        let q = on("│\n◆  Project name?\n│  my-app\n└\n").unwrap();
+        assert_eq!((q.text.as_str(), q.typing), ("Project name?", true));
+    }
+
+    #[test]
     fn a_list_with_boxes_to_tick_offers_no_answers() {
         for s in [
             "? Pick some (Press <space> to select)\n❯ ◯ One\n  ◯ Two\n",
@@ -417,6 +435,8 @@ mod tests {
             "Password:",
             "Enter passphrase for key 'id':",
             "One-time code:",
+            "Enter MFA code:",
+            "Enter the 6 digit code:",
         ] {
             let q = on(s).unwrap();
             assert!(q.secret && !q.typing && q.choices.is_empty(), "{s}");

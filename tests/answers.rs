@@ -80,8 +80,8 @@ impl Run {
 }
 
 fn give(j: &Job, reply: Reply) -> Result<(), String> {
-    let question = j.question.clone().unwrap();
-    send(&j.id, &Answer { question, reply })
+    let asked = j.asked;
+    send(&j.id, &Answer { asked, reply })
 }
 
 const MENU: &str = r#"
@@ -100,9 +100,13 @@ fn questions_are_answered_from_outside_the_window() {
     let yes =
         start("read -p 'Overwrite it? [y/N] ' a; read -p 'Which name: ' b; echo \"got $a $b\"");
     let menu = start(MENU);
+    let raw = start("stty -icanon -echo; printf 'Go on? (y/n) '; read -n1 a; printf '\\nDelete old data? [Y/n] '; if read -t 2 -n1 b; then echo leaked; else echo clean; fi; stty sane");
+    let twice = start(
+        "for i in 1 2 3; do read -p 'Enter a number: ' n; s=\"$s$n,\"; done; echo \"got $s\"",
+    );
     let secret = start("read -s -p 'Password: ' a; echo; echo \"length ${#a}\"");
     let key = start(
-        "read -rsn1 -p 'Go on? (y/n) ' a; echo; read -t 2 -rsn1 b; echo \"got $a then [$b]\"",
+        "read -rsn1 -p 'Go on? (y/n) ' a; echo; if read -t 2 -rsn1 b; then echo leaked; else echo \"got $a, clean\"; fi",
     );
 
     let j = yes.asks();
@@ -110,7 +114,7 @@ fn questions_are_answered_from_outside_the_window() {
     assert!(j.answerable());
     // An answer to an older question goes nowhere.
     let old = Answer {
-        question: "Delete it?".into(),
+        asked: j.asked + 1,
         reply: Reply::Choice("Yes".into()),
     };
     assert!(send(&j.id, &old).is_err());
@@ -132,7 +136,26 @@ fn questions_are_answered_from_outside_the_window() {
     let j = key.asks();
     give(&j, Reply::Choice("Yes".into())).unwrap();
     let said = key.end();
-    assert!(said.contains("got y then []"), "{said}");
+    assert!(said.contains("got y, clean"), "{said}");
+
+    let j = raw.asks();
+    give(&j, Reply::Choice("Yes".into())).unwrap();
+    let said = raw.end();
+    assert!(said.contains("clean"), "{said}");
+
+    // The same words can be asked again. Each time is a question of its own.
+    let first = twice.asks();
+    give(&first, Reply::Text("4".into())).unwrap();
+    let second = twice.wait("the second time", |j| {
+        j.question.is_some() && j.asked > first.asked
+    });
+    assert!(give(&first, Reply::Text("5".into())).is_err());
+    give(&second, Reply::Text("6".into())).unwrap();
+    let third = twice.wait("the third time", |j| {
+        j.question.is_some() && j.asked > second.asked
+    });
+    give(&third, Reply::Text(String::new())).unwrap();
+    assert!(twice.end().contains("got 4,6,,"));
 
     let j = secret.asks();
     assert!(j.secret && !j.answerable());

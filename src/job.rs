@@ -35,6 +35,8 @@ pub struct Job {
     pub lines: usize,
     pub tail: Vec<String>,
     pub question: Option<String>,
+    /// How many questions there were, which numbers the latest one.
+    pub asked: u64,
     /// Answers it offers, in its own order.
     pub choices: Vec<String>,
     /// Whether it takes words of the user's own.

@@ -71,8 +71,21 @@ struct Sending {
 enum Step {
     /// The arrow keys were pressed. Return follows once this choice is pointed at.
     Point(String),
-    /// The words were typed. Return follows if the question is still there.
-    Return(String),
+    /// The words were typed. Return follows if the question still stands where it stood.
+    Return { stem: String, place: Place },
+}
+
+/// How often a question is on the screen, and how far the cursor is below the last one.
+type Place = Option<(usize, usize)>;
+
+/// Runs something that reads the screen. A mistake in it must never stop the user's command,
+/// and its message would land in the middle of the command's own output.
+fn guarded<T>(act: impl FnOnce() -> T) -> Option<T> {
+    let loud = take_hook();
+    set_hook(Box::new(|_| {}));
+    let result = catch_unwind(AssertUnwindSafe(act)).ok();
+    set_hook(loud);
+    result
 }
 
 struct Recorder {
@@ -131,15 +144,9 @@ impl Recorder {
         }
     }
 
-    /// A mistake in reading the screen must never stop the user's command.
     fn on_screen(&mut self, act: impl FnOnce(&mut vt100::Parser)) {
         if let Some(mut screen) = self.screen.take() {
-            // Its message would land in the middle of the command's own output.
-            let loud = take_hook();
-            set_hook(Box::new(|_| {}));
-            let fine = catch_unwind(AssertUnwindSafe(|| act(&mut screen))).is_ok();
-            set_hook(loud);
-            if fine {
+            if guarded(|| act(&mut screen)).is_some() {
                 self.screen = Some(screen);
             }
         }
@@ -172,8 +179,22 @@ impl Recorder {
 
     fn look(&self) -> Option<Question> {
         let hidden = self.keyboard.as_ref()?.mode().1;
-        let (rows, cursor) = self.rows()?;
-        question::read(&rows, cursor, hidden)
+        guarded(|| {
+            let (rows, cursor) = self.rows()?;
+            question::read(&rows, cursor, hidden)
+        })?
+    }
+
+    fn place(&self, stem: &str) -> Place {
+        guarded(|| {
+            let (rows, cursor) = self.rows()?;
+            let found = rows.iter().take(cursor + 1).enumerate();
+            let found: Vec<usize> = found
+                .filter(|(_, r)| r.contains(stem))
+                .map(|(y, _)| y)
+                .collect();
+            Some((found.len(), cursor - found.last()?))
+        })?
     }
 
     fn ask(&mut self, q: Option<Question>) {
@@ -186,6 +207,7 @@ impl Recorder {
             .collect();
         j.typing = q.as_ref().is_some_and(|q| q.typing);
         j.secret = q.as_ref().is_some_and(|q| q.secret);
+        j.asked += u64::from(q.is_some());
         self.asked = q;
         self.dirty = true;
     }
@@ -236,7 +258,7 @@ impl Recorder {
         }
         let keyboard = self.keyboard.as_ref().ok_or_else(gone)?;
         let (whole_lines, hidden) = keyboard.mode();
-        let q = self.asked.as_ref().filter(|q| q.text == a.question);
+        let q = self.asked.as_ref().filter(|_| self.job.asked == a.asked);
         let q = q.ok_or_else(gone)?;
         if q.secret || hidden {
             return Err("termi does not type passwords. Use its own window.".into());
@@ -270,8 +292,10 @@ impl Recorder {
             keyboard.press(&format!("{text}\r"))?;
             return Ok(None);
         }
+        let stem = question::stem(&q.text).to_string();
+        let place = self.place(&stem);
         keyboard.press(&text)?;
-        Ok(Some(Step::Return(q.text.clone())))
+        Ok(Some(Step::Return { stem, place }))
     }
 
     /// Finishes an answer once the screen shows that it was understood.
@@ -296,14 +320,14 @@ impl Recorder {
                 }
             }
             // Some commands take a single key. Return would answer their next question.
-            Step::Return(text) => {
-                let start: String = text.chars().take(40).collect();
-                let near = self.rows().is_some_and(|(rows, at)| {
-                    rows[at.saturating_sub(1)..=at]
-                        .iter()
-                        .any(|r| r.contains(&start))
-                });
-                Ok(near)
+            Step::Return { stem, place } => {
+                let heard = self.heard > s.since;
+                let settled = self.heard.elapsed() > Duration::from_millis(120);
+                if !(heard && settled) && waited < Duration::from_millis(1000) {
+                    return;
+                }
+                let reads_keys = self.keyboard.as_ref().is_some_and(|k| !k.mode().0);
+                Ok(reads_keys && place.is_some() && self.place(stem) == *place)
             }
         };
         let result = ready.and_then(|press| match &self.keyboard {
@@ -531,13 +555,13 @@ fn in_terminal(
     thread::spawn(move || {
         let mut buf = [0; 4096];
         while let Ok(n @ 1..) = io::stdin().read(&mut buf) {
+            // Said first, so that it never arrives after the next question.
+            if buf[..n].contains(&b'\r') {
+                let _ = typed.send(Event::Answered);
+            }
             let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
             if w.write_all(&buf[..n]).and_then(|()| w.flush()).is_err() {
                 break;
-            }
-            drop(w);
-            if buf[..n].contains(&b'\r') {
-                let _ = typed.send(Event::Answered);
             }
         }
     });

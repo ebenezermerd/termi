@@ -38,7 +38,7 @@ The command behaves as it always does. termi passes its output, your typing and 
 | `/` | Find by name, port or project |
 | `v` | Change the drawing. termi remembers it for that kind of process |
 | `s` | Stop it. termi always asks first |
-| `1` to `9` | Answer a question it asks. `Enter` lets you type an answer |
+| `1` to `9` | Answer a question it asks. `Enter` lets you type an answer, `d` leaves its default |
 | `o` | Open its folder |
 | `w` | Open its address in the browser |
 | `a` | Back to everything |
