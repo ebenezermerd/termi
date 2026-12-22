@@ -1,18 +1,8 @@
 use std::{
-    collections::HashSet,
     io::{self, IsTerminal, Write},
     process::ExitCode,
-    thread,
-    time::Duration,
 };
-use termi::{
-    app,
-    config::Config,
-    containers::Reader,
-    job, plans,
-    procs::{self, Scanner},
-    run, settings, view,
-};
+use termi::{app, config::Config, job, procs::gather, run, settings, view};
 
 const HELP: &str = "\
 termi shows everything running in your terminal as drawings.
@@ -42,7 +32,8 @@ fn main() -> ExitCode {
         }
         ["run", "--", _, ..] => start(args[2..].to_vec()),
         ["run", first, ..] if first != "--" => start(args[1..].to_vec()),
-        ["settings"] => settings(),
+        ["settings"] => settings(false),
+        ["settings", "programs"] => settings(true),
         ["set", ref path @ .., value] if !path.is_empty() => set(path, value),
         ["preview", page, cols, rows] => {
             if let (Ok(c), Ok(r)) = (cols.parse(), rows.parse()) {
@@ -80,10 +71,14 @@ fn set(path: &[&str], value: &str) -> ExitCode {
 }
 
 /// Prints the settings and what can be chosen, for programs that change them.
-fn settings() -> ExitCode {
+fn settings(programs: bool) -> ExitCode {
     match Config::load() {
         Ok(c) => {
-            let all = settings::describe(&c, &items());
+            let all = if programs {
+                settings::programs(&gather())
+            } else {
+                settings::describe(&c)
+            };
             // A reader that closes early is not a mistake.
             let _ = writeln!(io::stdout(), "{all}");
             ExitCode::SUCCESS
@@ -103,26 +98,9 @@ fn start(command: Vec<String>) -> ExitCode {
     }
 }
 
-fn items() -> Vec<procs::Item> {
-    let mut scanner = Scanner::default();
-    let mut docker = Reader::default();
-    let nobody = HashSet::new();
-    scanner.scan();
-    docker.read(&nobody);
-    // CPU use is measured between two readings.
-    thread::sleep(Duration::from_millis(300));
-    let now = job::now();
-    let mut items = scanner.scan();
-    procs::add_containers(&mut items, docker.read(&nobody).unwrap_or_default(), now);
-    procs::add_plans(&mut items, plans::Reader::default().read(), now);
-    let show = Config::load().unwrap_or_default().show;
-    items.retain(|i| i.wanted(&show));
-    items
-}
-
 fn list() {
     let now = job::now();
-    for i in items() {
+    for i in gather() {
         let ports: Vec<String> = i.ports.iter().map(|p| format!(":{}", p.number)).collect();
         let line = format!(
             "{:<24} {:<14} {:<13} {:<22} {:<14} {:>6} {:>8}  {}",

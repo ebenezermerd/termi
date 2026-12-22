@@ -2,3 +2,4 @@ target/
 .DS_Store
 *.log
 PR_*.md
+mac/build/

@@ -115,14 +115,19 @@ impl App {
             let inner = Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2);
             let text = vec![
                 Line::from(tile.program.clone()).bold(),
-                Line::from("Not running now.").fg(t.muted),
+                Line::from(if self.ready {
+                    "Not running now."
+                } else {
+                    "Looking for it."
+                })
+                .fg(t.muted),
             ];
             f.render_widget(Paragraph::new(text), inner);
         }
     }
 }
 
-fn fits(t: &Tile, i: &Item) -> bool {
+pub(super) fn fits(t: &Tile, i: &Item) -> bool {
     i.name == t.program && (t.project.is_none() || t.project == i.project)
 }
 
