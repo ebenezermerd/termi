@@ -79,6 +79,16 @@ Connections inside Docker cannot be seen, so there termi shows what the project 
 
 A terminal without dots or colour gets a plain list.
 
+### Jobs that start by themselves
+
+termi reads your `crontab`, the launchd agents in `~/Library/LaunchAgents` on a Mac and your systemd timers on Linux, and shows when each one runs next. It never changes a schedule.
+
+Put `termi run` in front of the command in the schedule, and termi also shows how the last 14 runs went and which ones did not start. Misses are counted from the day termi first saw the schedule.
+
+### Programs that termi does not know
+
+termi says so and does not guess. Pick a drawing in its card, and termi uses that one for this program from now on. The choice is kept under `[taught]` in the settings file.
+
 ### What the words on a card mean
 
 * **Starting:** a server that has no port yet, during its first minute.
@@ -86,6 +96,7 @@ A terminal without dots or colour gets a plain list.
 * **Blocked:** it could not start because its port was taken. termi names the program that has it.
 * **Has warnings:** it worked, and it printed warnings.
 * **Forced to stop:** something killed it. The computer does this when memory runs out.
+* **Scheduled:** it is not running now and starts by itself later.
 * **Forgotten?:** it has run for three days or more and has hardly used the processor.
 
 When a command started with `termi run` asks something, you can answer it from termi. Answers are typed into the command for you. termi never takes passwords or codes: those stay in the command's own window.

@@ -8,7 +8,7 @@ use std::{
 use termi::{
     app,
     containers::Reader,
-    job,
+    job, plans,
     procs::{self, Scanner},
     run, view,
 };
@@ -77,6 +77,7 @@ fn list() {
     let now = job::now();
     let mut items = scanner.scan();
     procs::add_containers(&mut items, docker.read(&nobody).unwrap_or_default(), now);
+    procs::add_plans(&mut items, plans::Reader::default().read(), now);
     for i in items {
         let ports: Vec<String> = i.ports.iter().map(|p| format!(":{}", p.number)).collect();
         let line = format!(

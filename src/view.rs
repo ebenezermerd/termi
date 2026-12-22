@@ -7,6 +7,7 @@ use crate::{
     job::{self, Job},
     known::Kind,
     landed::Place,
+    plans::{self, Plan, Run},
     procs::Item,
     signs::{Metric, Report},
 };
@@ -38,6 +39,8 @@ pub enum State {
     /// Ended by force, from outside.
     Killed,
     Forgotten,
+    /// Not running now. It starts by itself later.
+    Planned,
 }
 
 impl State {
@@ -58,6 +61,7 @@ impl State {
             State::Blocked => "Blocked",
             State::Killed => "Forced to stop",
             State::Forgotten => "Forgotten?",
+            State::Planned => "Scheduled",
         }
     }
 
@@ -83,6 +87,9 @@ impl State {
 }
 
 pub fn state(i: &Item, now: u64) -> State {
+    if i.plan.is_some() {
+        return State::Planned;
+    }
     if let Some(c) = &i.container {
         return match c.condition {
             Condition::Running => State::Running,
@@ -184,6 +191,9 @@ pub fn share(i: &Item) -> Option<f64> {
 /// The drawings that make sense for an item. The first is the default.
 pub fn views(i: &Item) -> Vec<Form> {
     use Form::*;
+    if i.plan.is_some() {
+        return vec![Blocks, Number, Log];
+    }
     let job = i.job.as_ref();
     let mut own = Vec::new();
     if let Some(j) = job {
@@ -228,7 +238,8 @@ fn usual_views(i: &Item) -> Vec<Form> {
                 _ => vec![Pulse, Wave, Ring, Tape, Number],
             };
             if job.is_some_and(|_| !matches!(i.kind, Kind::Server | Kind::Database)) {
-                v.insert(0, Loop);
+                // What is not known starts with the drawing that claims the least.
+                v.insert(usize::from(i.kind == Kind::Other), Loop);
             }
             v.push(Log);
             v
@@ -239,12 +250,52 @@ fn usual_views(i: &Item) -> Vec<Form> {
 /// The drawing to use now: the one the user chose, if it still fits.
 pub fn form(i: &Item, config: &Config) -> Form {
     let views = views(i);
-    config
-        .views
-        .get(i.kind.key())
+    let taught = config.taught.get(&i.name).filter(|_| unknown(i));
+    [taught, config.views.get(key(i))]
+        .into_iter()
+        .flatten()
+        .find(|f| views.contains(f))
         .copied()
-        .filter(|f| views.contains(f))
         .unwrap_or(views[0])
+}
+
+/// The name in the settings file for the drawing of things like this.
+pub fn key(i: &Item) -> &'static str {
+    match i.plan {
+        Some(_) => "scheduled",
+        None => i.kind.key(),
+    }
+}
+
+/// Whether termi has no idea what this program does, so that each one gets a drawing of its own.
+pub fn unknown(i: &Item) -> bool {
+    matches!(i.kind, Kind::Other | Kind::Script) && i.container.is_none() && i.plan.is_none()
+}
+
+/// What is left until a planned job runs.
+fn due(i: &Item, now: u64) -> Option<u64> {
+    Some(i.plan.as_ref()?.next?.saturating_sub(now))
+}
+
+/// The wait in large digits, and what they mean.
+fn wait(p: &Plan, now: u64) -> (String, String) {
+    let Some(left) = p.next.map(|t| t.saturating_sub(now)) else {
+        return ("?".into(), "It is not known when it runs next.".into());
+    };
+    match left {
+        0..=3599 => (
+            format!("{}m", left.div_ceil(60)),
+            "Minutes until the next run.".into(),
+        ),
+        3600..=172_799 => (
+            format!("{}:{:02}", left / 3600, left / 60 % 60),
+            "Hours and minutes until the next run.".into(),
+        ),
+        _ => (
+            format!("{}d", left / 86_400),
+            "Days until the next run.".into(),
+        ),
+    }
 }
 
 pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
@@ -252,7 +303,10 @@ pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
     let progress = progress(i).cloned();
     let signs = i.job.as_ref().map(|j| &j.signs);
     let metric = signs.and_then(|s| s.metric.as_ref());
-    let told = i.job.as_ref().and_then(number);
+    let told = match &i.plan {
+        Some(p) => Some(wait(p, now)),
+        None => i.job.as_ref().and_then(number),
+    };
     let (big, big_note) = match &progress {
         _ if told.is_some() => told.unwrap_or_default(),
         Some(Progress::Steps { now, total }) => (
@@ -294,6 +348,11 @@ pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
             let ago = |t: &u64| ms.saturating_sub(*t) as f64 / 1000.0;
             s.woke.iter().map(ago).collect()
         }),
+        due: due(i, now),
+        past: i
+            .plan
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.past.iter().map(|x| x.run).collect()),
     }
 }
 
@@ -404,6 +463,11 @@ pub fn size(bytes: f64) -> String {
 
 /// The small text at the bottom right of a card.
 pub fn side(i: &Item, now: u64) -> String {
+    if let Some(p) = &i.plan {
+        return p
+            .next
+            .map_or_else(|| p.words.clone(), |t| plans::moment(t, now));
+    }
     let job = i.job.as_ref();
     if let Some(j) = job.filter(|j| j.ended.is_some()) {
         return format!("{} ago", short(now.saturating_sub(j.ended.unwrap_or(now))));
@@ -436,6 +500,20 @@ pub fn side(i: &Item, now: u64) -> String {
 
 /// The line above the drawing in the focus view.
 pub fn caption(i: &Item, form: Form) -> String {
+    if let Some(p) = &i.plan {
+        let left = due(i, job::now()).map(|s| match (s / 3600, s / 60 % 60) {
+            (h @ 1..=47, m) if m > 0 => format!("{} {}", long(h * 3600), long(m * 60)),
+            _ => long(s),
+        });
+        return left.map_or_else(
+            || format!("Runs {}", p.words),
+            |l| format!("Next run in {l}"),
+        );
+    }
+    let last = i.job.as_ref().and_then(|j| j.tail.last());
+    if let (true, Form::Tape, Some(l)) = (unknown(i), form, last) {
+        return format!("Last line: {}", l.trim());
+    }
     if let Some(text) = i.job.as_ref().and_then(|j| told(j, form)) {
         return text;
     }
@@ -524,6 +602,9 @@ pub fn say(i: &Item, now: u64) -> String {
             }
         };
         return format!("{} container{place}. {more}", i.kind.words());
+    }
+    if let Some(p) = &i.plan {
+        return say_plan(p, &what);
     }
     if state(i, now) == State::Forgotten {
         return format!(
@@ -615,9 +696,41 @@ pub fn say(i: &Item, now: u64) -> String {
         _ => match left(i, now) {
             Some(s) => format!("{what} About {} left at this pace.", long(s)),
             None if !i.ports.is_empty() => format!("{what} {}", reach(i)),
+            None if i.kind == Kind::Other => {
+                let prints = now.saturating_sub(j.last_output) < 10;
+                let how = if prints { "alive and still printing" } else { "alive" };
+                format!("{what} termi does not know this program, so it does not guess what it does. It is {how}.")
+            }
             None => what,
         },
     }
+}
+
+fn say_plan(p: &Plan, what: &str) -> String {
+    let count = |r: Run| p.past.iter().filter(|x| x.run == r).count();
+    let (missed, failed) = (count(Run::Missed), count(Run::Failed));
+    let times = |n: usize| match n {
+        1 => "once".to_string(),
+        n => format!("{n} times"),
+    };
+    let past = match (p.past.len(), p.last_exit) {
+        (0, Some(0)) => " Its last run went well.".to_string(),
+        (0, Some(c)) => format!(" Its last run ended with error {c}."),
+        (0, None) if p.followed => " No run has been seen yet.".into(),
+        (0, None) => " Put termi run in front of its command to see how each run went.".into(),
+        (n, _) if missed + failed == 0 => format!(" Its last {n} runs went well."),
+        (n, _) => {
+            let mut bad = Vec::new();
+            if failed > 0 {
+                bad.push(format!("failed {}", times(failed)));
+            }
+            if missed > 0 {
+                bad.push(format!("did not start {}", times(missed)));
+            }
+            format!(" Of its last {n} runs, it {}.", bad.join(" and "))
+        }
+    };
+    format!("{what} It runs {}.{past}", p.words)
 }
 
 /// Where its files are, or are going.
@@ -671,6 +784,14 @@ pub fn details(i: &Item, now: u64) -> Vec<(&'static str, String)> {
     let mut d = vec![("Started by", i.by.clone())];
     if let Some(f) = &i.folder {
         d.push(("Folder", tidy_path(f)));
+    }
+    if let Some(p) = &i.plan {
+        d.push(("Runs", p.words.clone()));
+        if let Some(t) = p.next {
+            d.push(("Next run", plans::moment(t, now)));
+        }
+        d.push(("Command", p.command.join(" ")));
+        return d;
     }
     if let Some(p) = places(i).first() {
         let over = i.job.as_ref().is_some_and(|j| j.ended.is_some());
@@ -740,6 +861,7 @@ pub mod tests {
             start: 100,
             job,
             container: None,
+            plan: None,
             landed: Vec::new(),
             work: 1000,
             rival: None,
@@ -940,5 +1062,50 @@ pub mod tests {
         let mut server = item(Some(job(5.0)));
         server.kind = Kind::Server;
         assert_eq!(form(&server, &c), Form::Wave);
+    }
+
+    #[test]
+    fn a_planned_job_says_when_and_how_it_went() {
+        let mut p = plans::tests::nightly();
+        let now = job::now();
+        p.next = Some(now + 4 * 3600 + 25 * 60);
+        let mut all = Vec::new();
+        crate::procs::add_plans(&mut all, vec![p], now);
+        let mut i = all.remove(0);
+        assert!(!i.running() && !unknown(&i));
+        assert_eq!(state(&i, now).word(), "Scheduled");
+        assert_eq!(facts(&i, &[], now).big, "4:25");
+        assert!(say(&i, now).contains("every day at 02:00. No run has been seen yet."));
+        let p = i.plan.as_mut().unwrap();
+        p.past = [Run::Good, Run::Missed, Run::Good]
+            .map(|run| plans::Past {
+                at: now,
+                run,
+                last: String::new(),
+            })
+            .into();
+        assert!(say(&i, now).contains("Of its last 3 runs, it did not start once."));
+        i.plan.as_mut().unwrap().next = None;
+        assert_eq!(side(&i, now), "every day at 02:00");
+        assert_eq!(facts(&i, &[], now).due, None);
+    }
+
+    #[test]
+    fn each_unknown_program_can_have_its_own_drawing() {
+        let mut i = item(Some(Job {
+            tail: vec!["shard 3 flushed".into()],
+            last_output: job::now(),
+            ..Job::default()
+        }));
+        i.kind = Kind::Other;
+        i.name = "ingest".into();
+        let mut c = Config::default();
+        assert_eq!(form(&i, &c), Form::Tape);
+        assert!(caption(&i, Form::Tape).contains("shard 3 flushed"));
+        assert!(say(&i, job::now()).contains("does not guess"));
+        c.taught.insert("ingest".into(), Form::Wave);
+        assert_eq!(form(&i, &c), Form::Wave);
+        i.name = "other".into();
+        assert_eq!(form(&i, &c), Form::Tape);
     }
 }

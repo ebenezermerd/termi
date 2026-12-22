@@ -8,6 +8,7 @@ use crate::{
     job,
     known::Kind,
     landed::Place,
+    plans,
     procs::{self, Item, Scanner},
     question::{self, Answer, Reply},
     theme::Theme,
@@ -330,10 +331,14 @@ impl App {
                 self.typing = false;
             }
             Do::Show(form) => {
-                let Some(kind) = self.current().map(|i| i.kind) else {
-                    return;
-                };
-                self.config.views.insert(kind.key().into(), form);
+                let Some(i) = self.current() else { return };
+                let (name, key) = (i.name.clone(), view::key(i));
+                if view::unknown(i) {
+                    self.say(format!("Learned. {name} opens like this from now on."));
+                    self.config.taught.insert(name, form);
+                } else {
+                    self.config.views.insert(key.into(), form);
+                }
                 // A file that could not be read must not be written over.
                 if self.problem.is_none() {
                     if let Err(e) = self.config.save() {
@@ -343,6 +348,9 @@ impl App {
             }
             Do::AskStop => {
                 let Some(i) = self.current() else { return };
+                if i.plan.is_some() {
+                    return self.say("It is not running now. termi does not change its schedule.");
+                }
                 if !i.running() {
                     return self.say("It has already ended.");
                 }
@@ -935,6 +943,9 @@ impl App {
             }
             State::Running if !t.plain => Span::from("●"),
             State::Done if !t.plain => Span::from("✓").fg(t.muted),
+            State::Planned if i.plan.as_ref().is_some_and(plans::Plan::trouble) => {
+                Span::from(" Look at it ").bg(t.accent).fg(t.ink)
+            }
             _ if st.calls() => Span::from(format!(" {} ", st.word()))
                 .bg(t.accent)
                 .fg(t.ink),
@@ -1088,6 +1099,29 @@ impl App {
 
     fn log(&self, f: &mut Frame, r: Rect, i: &Item) -> String {
         let t = self.theme;
+        if let Some(p) = &i.plan {
+            let now = job::now();
+            let from = p.past.len().saturating_sub(r.height as usize);
+            let mut lines: Vec<Line> = p.past[from..]
+                .iter()
+                .map(|x| {
+                    let line = Line::from(cut(&x.line(now), r.width as usize));
+                    match x.run {
+                        plans::Run::Good => line,
+                        _ => line.fg(t.accent),
+                    }
+                })
+                .collect();
+            if lines.is_empty() {
+                lines.push(Line::from("No run has been seen yet."));
+                if !p.followed {
+                    let text = "Put termi run in front of its command to see them here.";
+                    lines.push(Line::from(text).fg(t.muted));
+                }
+            }
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), r);
+            return "One line for each run, the latest last.".into();
+        }
         let tail = match (&i.job, &i.container) {
             (Some(j), _) => &j.tail,
             (_, Some(Container { log: Some(l), .. })) => l,
@@ -1219,7 +1253,12 @@ impl App {
             return self.choices(f, at, &j);
         }
         if wide {
-            at.text(f, Line::from("Show as").fg(t.muted));
+            let head = if view::unknown(i) {
+                "You can teach termi how to show it"
+            } else {
+                "Show as"
+            };
+            at.text(f, Line::from(head).fg(t.muted));
             for v in view::views(i) {
                 let Some(row) = at.row() else { return };
                 let on = v == form;
@@ -1352,11 +1391,13 @@ fn cut_start(s: &str, w: usize) -> String {
 fn watch_processes(docker: Watcher) -> Receiver<Vec<Item>> {
     let (tx, rx) = channel();
     thread::spawn(move || {
+        let plans = plans::Watcher::start();
         let mut scanner = Scanner::default();
         let mut wait = Duration::from_millis(250);
         loop {
             let mut items = scanner.scan();
             procs::add_containers(&mut items, docker.found(), job::now());
+            procs::add_plans(&mut items, plans.found(), job::now());
             if tx.send(items).is_err() {
                 break;
             }
