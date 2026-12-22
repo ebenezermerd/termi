@@ -29,11 +29,13 @@ impl Place {
     }
 
     fn job(&self) -> Job {
-        let dir = self.0.join("termi/jobs");
-        let mut files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
-        let file = files.find(|f| f.extension().is_some_and(|e| e == "json"));
-        let file = file.unwrap();
-        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+        self.find().unwrap()
+    }
+
+    fn find(&self) -> Option<Job> {
+        let mut files = fs::read_dir(self.0.join("termi/jobs")).ok()?.flatten();
+        let file = files.find(|f| f.path().extension().is_some_and(|e| e == "json"))?;
+        serde_json::from_slice(&fs::read(file.path()).ok()?).ok()
     }
 }
 
@@ -208,13 +210,39 @@ fn a_program_that_fills_the_window_is_shown_and_then_forgotten() {
     for (k, v) in place.command(&[]).get_envs() {
         c.env(k, v.unwrap_or_default());
     }
-    let script = "printf '\\033[?1049h\\033[2;3Hhello there'; sleep 2; printf '\\033[?1049l'";
+    let script = "printf '\\033[?1049h\\033[2;3Hhello there\\r\\n144 passed; 4 failed\\r\\n'; \
+                  read x; printf '\\033[?1049l'";
     c.args(["run", "sh", "-c", script]);
     let mut child = pty.slave.spawn_command(c).unwrap();
     let mut out = pty.master.try_clone_reader().unwrap();
     std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-    std::thread::sleep(std::time::Duration::from_millis(1400));
-    assert_eq!(place.job().signs.screen[1], "  hello there");
+    let start = std::time::Instant::now();
+    let shown = loop {
+        // The record may not be there yet, or be half a second behind.
+        let screen = place.find().map(|j| j.signs.screen).unwrap_or_default();
+        if screen.len() > 1 || start.elapsed().as_secs() > 20 {
+            break screen;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(shown.get(1).map(String::as_str), Some("  hello there"));
+    pty.master.take_writer().unwrap().write_all(b"\r").unwrap();
     child.wait().unwrap();
-    assert!(place.job().signs.screen.is_empty());
+    let signs = place.job().signs;
+    assert!(signs.screen.is_empty());
+    // What an open document says is not about the job.
+    assert_eq!(signs.report, None);
+}
+
+#[test]
+fn results_of_a_second_run_replace_the_first() {
+    let place = Place::new("rerun");
+    place.run("echo '5 passed; 1 failed'; echo '4 passed; 0 failed'");
+    let report = |p: &Place| p.job().signs.report.map(|r| (r.total, r.bad));
+    assert_eq!(report(&place), Some((10, 1)));
+    let place = Place::new("rerun-clear");
+    place.run(
+        "echo '5 passed; 1 failed'; sleep 0.3; printf '\\033[2J\\033[H'; echo '6 passed; 0 failed'",
+    );
+    assert_eq!(report(&place), Some((6, 0)));
 }

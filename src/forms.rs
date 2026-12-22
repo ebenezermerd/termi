@@ -68,7 +68,7 @@ impl Form {
             Form::Ripple => "a ring for each rebuild",
             Form::Ridges => "its number, over time",
             Form::Stars => "one for each result",
-            Form::Tunnel => "moves while connected",
+            Form::Tunnel => "moves while it runs",
             Form::Queue => "who is waiting",
             Form::Screen => "what its window shows",
             Form::Number => "readable from afar",
@@ -941,7 +941,7 @@ fn tunnel(g: &mut Grid, x: &Facts, f: f64) -> String {
             }
         }
     }
-    "It moves while it is connected. Colour means it is busy now.".into()
+    "It moves while it runs. Colour means it is busy now.".into()
 }
 
 fn queue(g: &mut Grid, x: &Facts, f: f64) -> String {

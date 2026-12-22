@@ -858,7 +858,8 @@ impl App {
             .unwrap_or_default();
         let mut facts = view::facts(i, &history, now);
         if !self.config.movement {
-            // Each ring keeps its place instead of travelling.
+            // Each recent ring keeps its place instead of travelling.
+            facts.bursts.retain(|age| *age < 10.0);
             for (n, age) in facts.bursts.iter_mut().rev().enumerate() {
                 *age = 2.0 + n as f64 * 2.0;
             }

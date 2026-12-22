@@ -8,7 +8,7 @@ use crate::{
     known::Kind,
     landed::Place,
     procs::Item,
-    signs::Metric,
+    signs::{Metric, Report},
 };
 use std::{cmp::Ordering, path::Path};
 
@@ -109,7 +109,14 @@ fn trend(j: &Job) -> Option<&Metric> {
 /// How many are waiting, unless it said so too long ago.
 fn waiting(j: &Job) -> Option<usize> {
     let w = j.signs.waiting.as_ref()?;
-    (j.ended.is_none() && j.last_output.saturating_sub(w.at) < 120).then_some(w.count)
+    (j.ended.is_none() && job::now().saturating_sub(w.at) < 120).then_some(w.count)
+}
+
+/// The results it gave. A job that failed without a bad result failed for another reason, and
+/// then "all good" would be wrong.
+fn results(j: &Job) -> Option<&Report> {
+    let r = j.signs.report.as_ref()?;
+    (r.bad > 0 || !j.failed()).then_some(r)
 }
 
 /// The drawings that make sense for an item. The first is the default.
@@ -123,7 +130,7 @@ pub fn views(i: &Item) -> Vec<Form> {
             (Screen, !s.screen.is_empty()),
             (Columns, s.has_parts()),
             (Ridges, trend(j).is_some()),
-            (Stars, s.report.is_some()),
+            (Stars, results(j).is_some()),
             (Queue, waiting(j).is_some()),
             (Ripple, i.kind == Kind::Watcher),
         ];
@@ -214,8 +221,10 @@ pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
         parts: signs.map_or_else(Vec::new, |s| s.parts.iter().map(|p| p.1).collect()),
         values: metric.map_or_else(Vec::new, |m| m.values.iter().copied().collect()),
         value_name: metric.map_or_else(String::new, |m| m.name.replace('_', " ")),
-        results: signs
-            .and_then(|s| s.report.as_ref())
+        results: i
+            .job
+            .as_ref()
+            .and_then(results)
             .map(|r| (r.total, r.bad, r.unit.clone())),
         waiting: i.job.as_ref().and_then(waiting).unwrap_or(0),
         bursts: signs.map_or_else(Vec::new, |s| {
@@ -239,7 +248,7 @@ fn number(j: &Job) -> Option<(String, String)> {
             format!("The latest {}.{better}", m.name.replace('_', " ")),
         ));
     }
-    if let Some(r) = &j.signs.report {
+    if let Some(r) = results(j) {
         let note = format!("To fix, out of {} {}s.", r.total, r.unit);
         return Some((r.bad.to_string(), note));
     }
@@ -400,7 +409,7 @@ fn told(j: &Job, form: Form) -> Option<String> {
             format!("{name} {}, {way} {}", value(last), value(first))
         }
         Form::Stars => {
-            let r = s.report.as_ref()?;
+            let r = results(j)?;
             let plural = if r.total == 1 { "" } else { "s" };
             let unit = &r.unit;
             match r.bad {
@@ -474,17 +483,13 @@ pub fn say(i: &Item, now: u64) -> String {
             "{what} It has printed nothing for {}, and is barely using the computer.",
             long(now.saturating_sub(j.last_output))
         ),
-        State::Failed | State::Done if j.signs.report.is_some() => {
-            let r = j.signs.report.clone().unwrap_or_default();
+        State::Failed | State::Done if results(j).is_some() => {
+            let r = results(j).cloned().unwrap_or_default();
             let all = format!("It checked {} {}s in", r.total, r.unit);
-            let end = match (r.bad, j.exit) {
-                (0, Some(0)) => "All of them are good.".to_string(),
-                (0, code) => format!(
-                    "They are good, but it ended with error {}. Its last lines are under Log.",
-                    code.unwrap_or(1)
-                ),
-                (1, _) => "One needs fixing. Its last lines are under Log.".into(),
-                (n, _) => format!("{n} need fixing. The last lines are under Log."),
+            let end = match r.bad {
+                0 => "All of them are good.".to_string(),
+                1 => "One needs fixing. Its last lines are under Log.".into(),
+                n => format!("{n} need fixing. The last lines are under Log."),
             };
             format!("{what} {all} {}. {end}", took(j.ended.unwrap_or(now)))
         }
@@ -606,7 +611,7 @@ pub fn details(i: &Item, now: u64) -> Vec<(&'static str, String)> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::signs::{Report, Waiting};
+    use crate::signs::Waiting;
 
     pub fn item(job: Option<Job>) -> Item {
         Item {
@@ -672,8 +677,13 @@ pub mod tests {
         assert_eq!(first(&|_| {}), Form::Loop);
         assert_eq!(
             first(&|j| j.signs.parts = vec![("a".into(), 0.1), ("b".into(), 0.4)]),
-            Form::Columns
+            Form::Loop
         );
+        let layers = |j: &mut Job| {
+            j.signs.parts = vec![("a".into(), 0.1), ("b".into(), 0.4)];
+            j.signs.together = true;
+        };
+        assert_eq!(first(&layers), Form::Columns);
         let losses = |j: &mut Job| {
             for v in ["0.9", "0.7", "0.5", "0.4"] {
                 j.signs.read(&format!("loss: {v}"), true);
@@ -695,14 +705,8 @@ pub mod tests {
         };
         assert_eq!(first(&over), Form::Stars);
         let line = |at| move |j: &mut Job| j.signs.waiting = Some(Waiting { count: 3, at });
-        assert_eq!(first(&line(149)), Form::Queue);
-        assert_eq!(
-            first(&|j| {
-                j.last_output = 900;
-                line(149)(j);
-            }),
-            Form::Loop
-        );
+        assert_eq!(first(&line(job::now())), Form::Queue);
+        assert_eq!(first(&line(job::now() - 600)), Form::Loop);
     }
 
     #[test]
@@ -714,6 +718,15 @@ pub mod tests {
         let i = item(Some(j));
         assert_eq!(caption(&i, Form::Stars), "148 tests checked, 4 to fix");
         assert!(say(&i, 110).contains("4 need fixing"));
+
+        // It failed for a reason that is not in the results.
+        let mut j = i.job.clone().unwrap();
+        j.signs = Default::default();
+        j.signs.read("144 passed; 0 failed", true);
+        let i = item(Some(j));
+        assert!(!views(&i).contains(&Form::Stars));
+        assert!(!caption(&i, Form::Stars).contains("good"));
+        assert!(say(&i, 110).contains("with error 1"));
     }
 
     #[test]

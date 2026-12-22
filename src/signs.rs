@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::LazyLock};
 
-const MOST_PARTS: usize = 24;
+const MOST_PARTS: usize = 300;
 const MOST_VALUES: usize = 240;
 const MOST_WAKES: usize = 8;
 
@@ -13,6 +13,9 @@ const MOST_WAKES: usize = 8;
 pub struct Signs {
     /// Pieces that move at the same time, and how far each one is from 0 to 1.
     pub parts: Vec<(String, f64)>,
+    /// Whether an earlier part moved after a later one began. Files that come one after
+    /// another, and tables with a share in each row, never do that.
+    pub together: bool,
     pub metric: Option<Metric>,
     pub report: Option<Report>,
     /// Things waiting in line, when it says so.
@@ -77,6 +80,15 @@ static PASSED: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b(\d+)\s+(?:tests?\s+)?(?:passed|passing|pass)\b"));
 static FAILED: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b(\d+)\s+(?:tests?\s+)?(?:failed|failing|fail|failures?)\b"));
+/// A line that only counts failures. It must look like a result and not like a sentence.
+static ONLY_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)^\s*(?:=+\s*|tests:?\s+|[✘✗×✖]\s*)?(\d+)\s+(?:failed|failing|fail)\b(?:\s*\(|\s*,|\s*=|\s+in\b|\s*$)",
+    )
+});
+/// Tests that could not even start, as pytest counts them.
+static BROKEN: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)^=*\s*(?:\d+ \w+, )*(\d+) errors?\b.*\bin [\d.]+s\b"));
 static CHECKED: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\bin (\d+) files?\b.*\bchecked (\d+) (?:source )?files?\b"));
 static CLEAN: LazyLock<Regex> =
@@ -107,9 +119,15 @@ impl Signs {
             self.woke.pop_front();
         }
         if again {
-            // A watcher starts over, so its last result no longer counts.
-            self.report = None;
+            self.start_over();
         }
+    }
+
+    /// Forgets the results of a run that is being done again.
+    pub fn start_over(&mut self) {
+        self.report = None;
+        self.parts.clear();
+        self.together = false;
     }
 
     /// Reads a line. `settled` is false for one that may still be drawn over.
@@ -119,8 +137,9 @@ impl Signs {
         }
         if let Some((name, share)) = part(line) {
             // Fetching a layer and unpacking it each count from zero.
-            if let Some(p) = self.parts.iter_mut().find(|p| p.0 == name) {
-                p.1 = p.1.max(share);
+            if let Some(n) = self.parts.iter().position(|p| p.0 == name) {
+                self.together |= n + 1 < self.parts.len();
+                self.parts[n].1 = self.parts[n].1.max(share);
             } else if self.parts.len() < MOST_PARTS {
                 self.parts.push((name, share));
             }
@@ -174,7 +193,7 @@ impl Signs {
 
     /// Whether several pieces really move side by side.
     pub fn has_parts(&self) -> bool {
-        self.parts.len() > 1
+        self.together
     }
 }
 
@@ -222,10 +241,15 @@ fn report(line: &str) -> Option<Report> {
     {
         return None;
     }
-    let passed = PASSED.captures(line).and_then(|c| n(&c, 1));
-    let failed = FAILED.captures(line).and_then(|c| n(&c, 1));
-    let good = passed?;
-    let bad = failed.unwrap_or(0);
+    let count = |r: &Regex| r.captures(line).and_then(|c| n(&c, 1));
+    let passed = count(&PASSED);
+    // Many tools give good and bad results a line each.
+    let failed = match passed {
+        Some(_) => count(&FAILED),
+        None => count(&ONLY_FAILED),
+    };
+    let good = passed.unwrap_or(0);
+    let bad = failed.unwrap_or(0) + count(&BROKEN).unwrap_or(0);
     (good + bad > 0).then(|| Report {
         total: good + bad,
         bad,
@@ -257,9 +281,63 @@ mod tests {
         let s = after(&[
             "model-00001-of-00002.safetensors:  45%|████      | 2.1G/4.7G",
             "model-00002-of-00002.safetensors:  12%|█         | 0.5G/4.7G",
+            "model-00001-of-00002.safetensors:  46%|████      | 2.2G/4.7G",
         ]);
+        assert!(s.has_parts());
         assert_eq!(s.parts.len(), 2);
         assert!(!after(&["Progress: 45%", " 12% done"]).has_parts());
+    }
+
+    #[test]
+    fn things_that_come_one_after_another_are_not_parts() {
+        // A coverage table, files copied in turn, and a label that holds a changing size.
+        for lines in [
+            [
+                "src/a.py     20      2    90%",
+                "src/b.py     31      0   100%",
+                "src/c.py      8      4    50%",
+            ],
+            [
+                "notes-1.txt   40%  1MB",
+                "notes-1.txt  100%  2MB",
+                "notes-2.txt   12%  1MB",
+            ],
+            [
+                "model.bin 12 MB  45%",
+                "model.bin 13 MB  48%",
+                "model.bin 14 MB  52%",
+            ],
+        ] {
+            assert!(!after(&lines).has_parts(), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn failures_are_never_lost() {
+        let of = |lines: &[&str]| after(lines).report.map(|r| (r.total, r.bad));
+        // mocha, bun and Playwright give each result a line of its own.
+        assert_eq!(of(&["  12 passing (31ms)", "  1 failing"]), Some((13, 1)));
+        assert_eq!(of(&[" 12 pass", " 1 fail"]), Some((13, 1)));
+        assert_eq!(
+            of(&[
+                "  1 failed",
+                "    a.spec.ts:3:1 › opens",
+                "  11 passed (3.2s)"
+            ]),
+            Some((12, 1))
+        );
+        assert_eq!(
+            of(&["===== 5 passed, 2 errors in 0.20s ====="]),
+            Some((7, 2))
+        );
+        assert_eq!(of(&["===== 3 failed in 0.12s ====="]), Some((3, 3)));
+        assert_eq!(
+            of(&["===== 1 failed, 2 errors in 0.12s ====="]),
+            Some((3, 3))
+        );
+        assert_eq!(of(&["Tests:       3 failed, 3 total"]), Some((3, 3)));
+        assert_eq!(of(&["      Tests  4 failed (4)"]), Some((4, 4)));
+        assert_eq!(of(&["2 failed attempts to reach the server"]), None);
     }
 
     #[test]
