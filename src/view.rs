@@ -142,7 +142,7 @@ fn lasting(i: &Item, now: u64) -> State {
 
 /// Whether it has been there for days and has hardly used the processor in all that time.
 fn idle(i: &Item, age: u64) -> bool {
-    age >= FORGOTTEN && i.kind != Kind::Assistant && i.cpu < 1.0 && i.work < age / 2
+    !i.system && age >= FORGOTTEN && i.kind != Kind::Assistant && i.cpu < 1.0 && i.work < age / 2
 }
 
 /// Seconds until it tries again, and how long the wait is.
@@ -223,28 +223,76 @@ pub fn views(i: &Item) -> Vec<Form> {
 }
 
 fn usual_views(i: &Item) -> Vec<Form> {
+    usual_forms(i.kind, progress(i), i.job.is_some())
+}
+
+fn usual_forms(kind: Kind, progress: Option<&Progress>, job: bool) -> Vec<Form> {
     use Form::*;
-    let job = i.job.as_ref();
-    match progress(i) {
+    match progress {
         Some(Progress::Steps { .. }) => vec![Layers, Ring, Number, Log],
         Some(Progress::Bytes { .. }) => vec![Capsule, Fill, Spiral, Ring, Number, Log],
         Some(Progress::Percent(_)) => vec![Spiral, Fill, Ring, Capsule, Number, Log],
         Some(Progress::Count { .. }) => vec![Fill, Spiral, Ring, Capsule, Number, Log],
         None => {
-            let mut v = match i.kind {
+            let mut v = match kind {
                 Kind::Server | Kind::Tunnel => vec![Wave, Pulse, Ring, Tape, Number],
                 Kind::Database => vec![Ring, Wave, Pulse, Tape, Number],
                 Kind::Other | Kind::Editor => vec![Tape, Pulse, Wave, Ring, Number],
                 _ => vec![Pulse, Wave, Ring, Tape, Number],
             };
-            if job.is_some_and(|_| !matches!(i.kind, Kind::Server | Kind::Database)) {
+            if job && !matches!(kind, Kind::Server | Kind::Database) {
                 // What is not known starts with the drawing that claims the least.
-                v.insert(usize::from(i.kind == Kind::Other), Loop);
+                v.insert(usize::from(kind == Kind::Other), Loop);
             }
             v.push(Log);
             v
         }
     }
+}
+
+/// All drawings that can fit a kind, the usual one first.
+pub fn offers(kind: Kind) -> Vec<Form> {
+    let some = |progress: Option<Progress>| {
+        let job = Job {
+            progress,
+            ..Job::default()
+        };
+        usual_forms(kind, job.progress.as_ref(), true)
+    };
+    let count = Progress::Count {
+        done: 1.0,
+        total: 2.0,
+        unit: String::new(),
+    };
+    let bytes = Progress::Bytes {
+        done: 1.0,
+        total: 2.0,
+    };
+    let steps = Progress::Steps { now: 1, total: 2 };
+    let known = match kind {
+        k if stays(k) || k == Kind::Assistant => vec![],
+        Kind::Download => vec![Some(bytes), Some(Progress::Percent(1.0))],
+        Kind::Build => vec![Some(steps), Some(count)],
+        _ => vec![Some(count), Some(steps)],
+    };
+    let mut all: Vec<Form> = Vec::new();
+    let own = match kind {
+        Kind::Watcher => vec![Form::Ripple],
+        Kind::Tunnel => vec![Form::Tunnel],
+        Kind::Editor => vec![Form::Screen],
+        _ => vec![],
+    };
+    let unknown = some(None);
+    for f in own
+        .into_iter()
+        .chain(known.into_iter().flat_map(some))
+        .chain(unknown)
+    {
+        if !all.contains(&f) {
+            all.push(f);
+        }
+    }
+    all
 }
 
 /// The drawing to use now: the one the user chose, if it still fits.
@@ -606,6 +654,17 @@ pub fn say(i: &Item, now: u64) -> String {
     if let Some(p) = &i.plan {
         return say_plan(p, &what);
     }
+    if i.system {
+        return format!(
+            "Part of {}. {}",
+            if cfg!(target_os = "macos") {
+                "macOS"
+            } else {
+                "the system"
+            },
+            reach(i)
+        );
+    }
     if state(i, now) == State::Forgotten {
         return format!(
             "{what} It has been running for {} and used the processor for {} in all that time. You may have forgotten it. Stopping it frees {}.",
@@ -862,6 +921,7 @@ pub mod tests {
             job,
             container: None,
             plan: None,
+            system: false,
             landed: Vec::new(),
             work: 1000,
             rival: None,

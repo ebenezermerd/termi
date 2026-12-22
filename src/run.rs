@@ -4,7 +4,7 @@ use crate::{
     job::{self, Job, TAIL},
     known::{self, Kind},
     landed::{self, Trail},
-    procs,
+    notify, procs,
     progress::{self, Lines, Output},
     question::{self, Answer, Question, Reply},
 };
@@ -110,6 +110,8 @@ struct Recorder {
     screen: Option<vt100::Parser>,
     keyboard: Option<Keyboard>,
     asked: Option<Question>,
+    /// The last question that a message was sent for.
+    told: String,
     /// It was answered and has not said anything since.
     answered: bool,
     sending: Option<Sending>,
@@ -271,6 +273,12 @@ impl Recorder {
         j.typing = q.as_ref().is_some_and(|q| q.typing);
         j.secret = q.as_ref().is_some_and(|q| q.secret);
         j.asked += u64::from(q.is_some());
+        // Moving through a menu brings the same question again.
+        if let Some(q) = q.as_ref().filter(|q| q.text != self.told) {
+            self.told = q.text.clone();
+            let name = known::describe(&self.job.command, Some(&self.job.folder)).0;
+            notify::tell(format!("{name} asks you"), q.text.trim().into());
+        }
         self.asked = q;
         self.dirty = true;
     }
@@ -443,6 +451,13 @@ impl Recorder {
         self.job.exit = Some(code);
         self.screen = None;
         self.save();
+        // 130 and 143 mean that the user stopped it.
+        if self.job.failed() && !matches!(code, 130 | 143) {
+            let name = known::describe(&self.job.command, Some(&self.job.folder)).0;
+            let last = self.job.tail.iter().rfind(|l| !l.trim().is_empty());
+            let last = last.map_or_else(|| format!("It ended with error {code}."), Clone::clone);
+            notify::tell(format!("{name} failed"), last);
+        }
     }
 }
 
@@ -484,6 +499,7 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
         screen: None,
         keyboard: None,
         asked: None,
+        told: String::new(),
         answered: false,
         sending: None,
         trail: None,

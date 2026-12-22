@@ -793,6 +793,19 @@ impl Watcher {
     }
 }
 
+/// A made up one, for the picture next to the settings.
+pub fn example() -> Plan {
+    let mut p = crontab("0 2 * * * termi run ./backup.sh\n").remove(0);
+    p.past = (0..PAST as u64)
+        .map(|n| Past {
+            at: job::now().saturating_sub((PAST as u64 - n) * DAY),
+            run: if n == 9 { Run::Missed } else { Run::Good },
+            last: "copied 312 files".into(),
+        })
+        .collect();
+    p
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;

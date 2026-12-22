@@ -20,6 +20,8 @@ pub struct Theme {
     pub ink: Color,
     /// Characters instead of braille.
     pub plain: bool,
+    /// Heavier dots.
+    pub bold: bool,
     accent_hex: u32,
     ink_hex: u32,
     colour: bool,
@@ -82,6 +84,12 @@ impl Theme {
             ]
         };
         (accent_hex, ink_hex) = (accent, ink);
+        let bold = c.dots == Dots::Bold;
+        let (dim, grey) = if bold {
+            (mix(dim, grey, 0.45), mix(grey, dot, 0.4))
+        } else {
+            (dim, grey)
+        };
         Theme {
             ground: paint(ground),
             card: paint(card),
@@ -94,6 +102,7 @@ impl Theme {
             accent: paint(accent),
             ink: paint(ink),
             plain: !colour || c.dots == Dots::Plain,
+            bold,
             accent_hex,
             ink_hex,
             colour,

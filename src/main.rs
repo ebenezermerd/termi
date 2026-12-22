@@ -7,10 +7,11 @@ use std::{
 };
 use termi::{
     app,
+    config::Config,
     containers::Reader,
     job, plans,
     procs::{self, Scanner},
-    run, view,
+    run, settings, view,
 };
 
 const HELP: &str = "\
@@ -19,6 +20,7 @@ termi shows everything running in your terminal as drawings.
   termi                  open the screen
   termi run <command>    run a command and show its progress in termi
   termi list             print what is running as plain text
+  termi set <name> <value>  change a setting, such as: termi set accent ember
   termi --version        print the version
 
 Settings are in ~/.config/termi/config.toml";
@@ -40,6 +42,15 @@ fn main() -> ExitCode {
         }
         ["run", "--", _, ..] => start(args[2..].to_vec()),
         ["run", first, ..] if first != "--" => start(args[1..].to_vec()),
+        ["settings"] => settings(),
+        ["set", ref path @ .., value] if !path.is_empty() => set(path, value),
+        ["preview", page, cols, rows] => {
+            if let (Ok(c), Ok(r)) = (cols.parse(), rows.parse()) {
+                // It ends when nobody reads it any more.
+                let _ = app::preview(page, c, r);
+            }
+            ExitCode::SUCCESS
+        }
         ["-h" | "--help" | "help"] => {
             println!("{HELP}");
             ExitCode::SUCCESS
@@ -55,6 +66,32 @@ fn main() -> ExitCode {
     }
 }
 
+fn fail(e: impl std::fmt::Display) -> ExitCode {
+    eprintln!("termi: {e}");
+    ExitCode::FAILURE
+}
+
+fn set(path: &[&str], value: &str) -> ExitCode {
+    let new = Config::load().and_then(|c| settings::set(&c, path, value));
+    match new.and_then(|c| c.save().map_err(|e| e.to_string())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    }
+}
+
+/// Prints the settings and what can be chosen, for programs that change them.
+fn settings() -> ExitCode {
+    match Config::load() {
+        Ok(c) => {
+            let all = settings::describe(&c, &items());
+            // A reader that closes early is not a mistake.
+            let _ = writeln!(io::stdout(), "{all}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
 fn start(command: Vec<String>) -> ExitCode {
     match run::run(command) {
         // The exit code of the command is passed on as it is.
@@ -66,7 +103,7 @@ fn start(command: Vec<String>) -> ExitCode {
     }
 }
 
-fn list() {
+fn items() -> Vec<procs::Item> {
     let mut scanner = Scanner::default();
     let mut docker = Reader::default();
     let nobody = HashSet::new();
@@ -78,7 +115,14 @@ fn list() {
     let mut items = scanner.scan();
     procs::add_containers(&mut items, docker.read(&nobody).unwrap_or_default(), now);
     procs::add_plans(&mut items, plans::Reader::default().read(), now);
-    for i in items {
+    let show = Config::load().unwrap_or_default().show;
+    items.retain(|i| i.wanted(&show));
+    items
+}
+
+fn list() {
+    let now = job::now();
+    for i in items() {
         let ports: Vec<String> = i.ports.iter().map(|p| format!(":{}", p.number)).collect();
         let line = format!(
             "{:<24} {:<14} {:<13} {:<22} {:<14} {:>6} {:>8}  {}",
