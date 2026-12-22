@@ -1,6 +1,7 @@
 //! The drawings. Each one turns what is known about a process into dots.
 
 use crate::grid::{digits_width, noise, Grid, ACCENT, DOT, DX, DY, FAINT, SOFT};
+use crate::plans::Run;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
 
@@ -25,6 +26,7 @@ pub enum Form {
     Tunnel,
     Queue,
     Screen,
+    Blocks,
     Number,
     Log,
 }
@@ -48,6 +50,7 @@ impl Form {
             Form::Tunnel => "Tunnel",
             Form::Queue => "Queue",
             Form::Screen => "Screen",
+            Form::Blocks => "Blocks",
             Form::Number => "Number",
             Form::Log => "Log",
         }
@@ -71,6 +74,7 @@ impl Form {
             Form::Tunnel => "moves while it runs",
             Form::Queue => "who is waiting",
             Form::Screen => "what its window shows",
+            Form::Blocks => "the time until it runs",
             Form::Number => "readable from afar",
             Form::Log => "the latest output",
         }
@@ -129,6 +133,9 @@ pub struct Facts {
     pub waiting: usize,
     /// Seconds since each of its latest bursts of work.
     pub bursts: Vec<f64>,
+    /// Seconds until it runs, for what starts by itself.
+    pub due: Option<u64>,
+    pub past: Vec<Run>,
 }
 
 impl Facts {
@@ -168,6 +175,7 @@ pub fn draw(form: Form, g: &mut Grid, x: &Facts, f: f64) -> String {
         Form::Stars => stars(g, x),
         Form::Tunnel => tunnel(g, x, f),
         Form::Queue => queue(g, x, f),
+        Form::Blocks => blocks(g, x),
         Form::Number => number(g, x),
         Form::Log | Form::Screen => String::new(),
     }
@@ -643,6 +651,80 @@ fn tape(g: &mut Grid, x: &Facts, f: f64) -> String {
         }
     }
     format!("One bar is one second of {}. Taller means more.", x.measure)
+}
+
+/// The size of one block, and what it is called.
+fn block_size(left: u64) -> (u64, &'static str) {
+    match left {
+        0..=21_600 => (900, "15 minutes"),
+        21_601..=86_400 => (3600, "an hour"),
+        86_401..=2_073_600 => (86_400, "a day"),
+        _ => (604_800, "a week"),
+    }
+}
+
+fn blocks(g: &mut Grid, x: &Facts) -> String {
+    const ACROSS: usize = 8;
+    const ALL: usize = 24;
+    let (w, h) = (g.w, g.h);
+    let k = ((w / digits_width(&x.big, 1).max(1)).min(h * 42 / 700)).max(1);
+    g.digits(&x.big, 0.0, 0.0, k, DOT);
+    let gap = if w > 90 { 2 } else { 1 };
+    let bw = ((w + gap) / ACROSS).saturating_sub(gap).max(1);
+    let top = 7 * k + h / 10;
+    let strip = match h {
+        _ if x.past.is_empty() => 0,
+        0..=45 => 3,
+        46..=70 => 5,
+        _ => 8,
+    };
+    let room = h.saturating_sub(top + strip + strip.min(4)) / 3;
+    let bh = room.saturating_sub(gap).min(bw * 85 / 100).max(2);
+    let (size, name) = block_size(x.due.unwrap_or(0));
+    let left = x.due.unwrap_or(0) as f64 / size as f64;
+    let full = (left.ceil() as usize).min(ALL);
+    for i in 0..ALL {
+        let (px, py) = ((i % ACROSS) * (bw + gap), top + i / ACROSS * (bh + gap));
+        let on = i >= ALL - full;
+        let next = on && i == ALL - full;
+        // The next block to go empties from the top.
+        let gone = if next && left <= ALL as f64 {
+            ((left.ceil() - left) * bh as f64).floor() as usize
+        } else {
+            0
+        };
+        for u in 0..bw {
+            for v in 0..bh {
+                let level = match (on, next) {
+                    (true, true) if v >= gone => ACCENT,
+                    (true, false) => DOT,
+                    (false, _) if (u + v) % 2 == 0 => FAINT,
+                    _ => continue,
+                };
+                g.put((px + u) as f64, (py + v) as f64, level);
+            }
+        }
+    }
+    let wide = if w > 90 { 2 } else { 1 };
+    for (i, run) in x.past.iter().rev().enumerate() {
+        let px = (w - 2).saturating_sub(i * (w - 2) / 13);
+        let (tall, level) = match run {
+            Run::Good => (strip, SOFT),
+            Run::Failed => (strip, ACCENT),
+            Run::Missed => (1, ACCENT),
+        };
+        g.block(px as f64, (h - tall) as f64, wide, tall, level);
+    }
+    let first = match x.due {
+        Some(_) => format!("One block is {name}."),
+        None => "Its timer does not say when it runs next.".into(),
+    };
+    let last = match (x.past.len(), x.past.iter().all(|r| *r == Run::Good)) {
+        (0, _) => "",
+        (_, true) => " Below, its last runs.",
+        _ => " Below, its last runs. Colour went wrong.",
+    };
+    first + last
 }
 
 fn number(g: &mut Grid, x: &Facts) -> String {
@@ -1273,7 +1355,7 @@ pub fn apply(mood: &Mood, g: &mut Grid, f: f64) {
 mod tests {
     use super::*;
 
-    const ALL: [Form; 16] = [
+    const ALL: [Form; 17] = [
         Form::Fill,
         Form::Spiral,
         Form::Ring,
@@ -1289,6 +1371,7 @@ mod tests {
         Form::Stars,
         Form::Tunnel,
         Form::Queue,
+        Form::Blocks,
         Form::Number,
     ];
 

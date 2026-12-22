@@ -6,6 +6,7 @@ use crate::{
     job::{self, Job},
     known::{self, Kind, SHELLS},
     landed::{Place, Trail},
+    plans::Plan,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -58,6 +59,8 @@ pub struct Item {
     pub start: u64,
     pub job: Option<Job>,
     pub container: Option<Container>,
+    /// Set for what starts by itself later on.
+    pub plan: Option<Plan>,
     /// Files that a download started without termi is writing.
     pub landed: Vec<Place>,
     /// Processor time of all its processes since they started, in milliseconds.
@@ -272,6 +275,7 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 folder,
                 job: job.cloned(),
                 container: None,
+                plan: None,
                 landed: Vec::new(),
                 work: members.iter().map(|p| p.work).sum(),
                 rival: None,
@@ -336,9 +340,49 @@ pub fn add_containers(items: &mut Vec<Item>, found: Vec<Container>, now: u64) {
         start: now.saturating_sub(c.age),
         job: None,
         container: Some(c),
+        plan: None,
         landed: Vec::new(),
         work: 0,
         rival: None,
+    }));
+    sort(items);
+}
+
+/// Puts what is planned for later after everything else.
+pub fn add_plans(items: &mut Vec<Item>, plans: Vec<Plan>, now: u64) {
+    // A run that went well is part of its plan soon after, so that they do not pile up.
+    items.retain(|i| {
+        !i.job.as_ref().is_some_and(|j| {
+            let over = j.ended.is_some_and(|t| now.saturating_sub(t) > 120);
+            over && !j.failed() && plans.iter().any(|p| p.ran(j))
+        })
+    });
+    items.extend(plans.into_iter().map(|p| {
+        let (name, kind) = known::describe(&p.command, p.folder.as_deref());
+        let root = p.folder.as_deref().and_then(project);
+        let folder_name = root.as_ref().and_then(|r| r.file_name());
+        Item {
+            key: format!("plan-{}-{}", p.by, p.id),
+            pid: p.id.bytes().map(u32::from).sum(),
+            members: Vec::new(),
+            name,
+            kind,
+            project: folder_name.map(|n| n.to_string_lossy().into_owned()),
+            root,
+            folder: p.folder.clone(),
+            by: p.by.into(),
+            starter: None,
+            ports: BTreeSet::new(),
+            cpu: 0.0,
+            memory: 0,
+            start: 0,
+            job: None,
+            container: None,
+            plan: Some(p),
+            landed: Vec::new(),
+            work: 0,
+            rival: None,
+        }
     }));
     sort(items);
 }
@@ -375,6 +419,7 @@ fn without_process(j: &Job) -> Item {
         start: j.started,
         job: Some(j.clone()),
         container: None,
+        plan: None,
         landed: Vec::new(),
         work: 0,
         rival: None,
@@ -383,6 +428,9 @@ fn without_process(j: &Job) -> Item {
 
 /// What needs the user comes first, background tools last.
 fn order(i: &Item) -> u8 {
+    if let Some(p) = &i.plan {
+        return if p.trouble() { 2 } else { 8 };
+    }
     if let Some(c) = &i.container {
         return match c.condition {
             Condition::Running | Condition::Paused => 4,
@@ -438,10 +486,45 @@ fn started_by(
     (shell.unwrap_or_else(|| "Not known".into()), None)
 }
 
+/// The timer that started this copy of termi. `above` holds the names of the processes above it,
+/// the nearest first. Timers belong to the system, so nothing but their name can be read.
+fn timer(above: &[String], first_session: bool, service: bool) -> Option<&'static str> {
+    const STEPS: [&str; 5] = ["env", "nice", "timeout", "caffeinate", "ionice"];
+    let first = above
+        .iter()
+        .map(|n| n.trim_start_matches('-'))
+        .find(|n| !SHELLS.contains(n) && !STEPS.contains(n));
+    match first {
+        Some("cron" | "crond" | "CRON") => Some("cron"),
+        // What a closed terminal leaves behind ends up under launchd too, in a session of its own.
+        Some("launchd") | None if first_session => Some("launchd"),
+        Some("systemd") if service => Some("systemd"),
+        _ => None,
+    }
+}
+
 /// Names whoever started this copy of termi, such as "Claude Code".
 pub fn who_started_this() -> String {
     let mut scanner = Scanner::default();
     scanner.refresh();
+    let mut above = Vec::new();
+    let mut at = Pid::from_u32(std::process::id());
+    while let Some(p) = scanner.system.process(at).and_then(|p| p.parent()) {
+        let Some(name) = scanner.system.process(p).map(|p| p.name()) else {
+            break;
+        };
+        above.push(name.to_string_lossy().into_owned());
+        if p == at || above.len() > 64 {
+            break;
+        }
+        at = p;
+    }
+    // SAFETY: getsid only reads.
+    let first_session = cfg!(target_os = "macos") && unsafe { libc::getsid(0) } == 1;
+    let service = std::env::var_os("INVOCATION_ID").is_some();
+    if let Some(timer) = timer(&above, first_session, service) {
+        return timer.into();
+    }
     let raw = scanner.raw();
     let by_pid: HashMap<u32, &Raw> = raw.iter().map(|p| (p.pid, p)).collect();
     let roles = raw.iter().map(|p| (p.pid, role(p))).collect();
@@ -668,6 +751,27 @@ mod tests {
             .iter()
             .map(|i| (i.name.as_str(), i.members.len()))
             .collect()
+    }
+
+    #[test]
+    fn timers_are_known_by_what_is_above() {
+        let who = |above: &str, first: bool, service: bool| {
+            let above: Vec<String> = above.split(' ').map(String::from).collect();
+            timer(&above, first, service)
+        };
+        assert_eq!(who("sh cron cron launchd", false, false), Some("cron"));
+        assert_eq!(who("launchd", true, false), Some("launchd"));
+        assert_eq!(who("bash sh launchd", true, false), Some("launchd"));
+        assert_eq!(who("sh systemd systemd", false, true), Some("systemd"));
+        for (above, first, service) in [
+            ("-zsh login Terminal launchd", true, false),
+            ("zsh launchd", false, false),
+            ("zsh tmux launchd", true, false),
+            ("bash gnome-terminal- systemd", false, true),
+            ("sh node cron", false, false),
+        ] {
+            assert_eq!(who(above, first, service), None, "{above}");
+        }
     }
 
     #[test]

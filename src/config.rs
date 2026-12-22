@@ -55,6 +55,8 @@ pub struct Config {
     pub movement: bool,
     /// Drawings chosen by the user, by kind of process.
     pub views: BTreeMap<String, Form>,
+    /// Drawings for programs that termi does not know, by the name of the program.
+    pub taught: BTreeMap<String, Form>,
 }
 
 impl Default for Config {
@@ -66,6 +68,7 @@ impl Default for Config {
             questions: Questions::default(),
             movement: true,
             views: BTreeMap::new(),
+            taught: BTreeMap::new(),
         }
     }
 }
@@ -125,6 +128,7 @@ mod tests {
             ..Config::default()
         };
         c.views.insert("server".into(), Form::Ring);
+        c.taught.insert("my tool.sh".into(), Form::Tape);
         let text = toml::to_string_pretty(&c).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
     }

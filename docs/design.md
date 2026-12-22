@@ -68,7 +68,7 @@ termi asks first and names what will stop. It sends a polite stop signal, only t
 
 ## Order of work
 
-1. The terminal screen with real processes, `termi run`, and the core drawings.
-2. Answering a question from inside termi (done), showing where finished files landed (done), and a first run screen.
-3. The remaining drawings and states, families of processes, and the star map for hundreds of processes.
+1. The terminal screen with real processes, `termi run`, and the core drawings (done).
+2. Answering a question from inside termi (done), showing where finished files landed (done), and a first run screen (done).
+3. The remaining drawings and states, families of processes, and the star map for hundreds of processes (done).
 4. The Mac app for settings.

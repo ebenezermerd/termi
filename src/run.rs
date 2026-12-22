@@ -533,6 +533,7 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
 
 fn watch(rec: &mut Recorder, rx: &Receiver<Event>, writing: &AtomicUsize) -> i32 {
     let mut code = None;
+    let mut patience = 6;
     loop {
         // Once the command has ended, keep reading only while output still arrives.
         let wait = if code.is_some() { 150 } else { 200 };
@@ -550,6 +551,10 @@ fn watch(rec: &mut Recorder, rx: &Receiver<Event>, writing: &AtomicUsize) -> i32
             Ok(Event::Exit(c)) => code = Some(c),
             Err(RecvTimeoutError::Timeout)
                 if code.is_none() || writing.load(Ordering::SeqCst) > 0 => {}
+            // A short command can be over before it is known who started it.
+            Err(RecvTimeoutError::Timeout) if rec.job.by.is_empty() && patience > 0 => {
+                patience -= 1;
+            }
             Err(_) => return code.unwrap_or(1),
         }
         if code.is_none() {

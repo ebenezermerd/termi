@@ -1,8 +1,9 @@
 //! The record that `termi run` keeps for each job, and that the screen reads.
 
-use crate::{config::state_dir, forms::Progress, landed::Place, question, signs::Signs};
+use crate::{config::state_dir, forms::Progress, landed::Place, plans, question, signs::Signs};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs, io,
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -149,14 +150,27 @@ fn alive(pid: u32) -> bool {
     pid > 1 && unsafe { libc::kill(pid as i32, 0) } == 0
 }
 
-/// Removes records of jobs that ended more than a day ago.
+/// Removes records of jobs that ended more than a day ago. What a timer started is kept until
+/// there are enough later runs of it.
 pub fn tidy() {
-    for job in read_all() {
+    let mut all = read_all();
+    all.sort_by_key(|j| std::cmp::Reverse(j.started));
+    let mut kept: HashMap<Vec<String>, usize> = HashMap::new();
+    // A command with the date in it is new each time, so its program has a limit as well.
+    let mut alike: HashMap<(PathBuf, String), usize> = HashMap::new();
+    for job in all {
+        let timed = plans::TIMERS.contains(&job.by.as_str());
+        let later = kept.entry(job.command.clone()).or_default();
+        let program = job.command.first().cloned().unwrap_or_default();
+        let same = alike.entry((job.folder.clone(), program)).or_default();
+        let wanted = timed && *later < plans::PAST && *same < 4 * plans::PAST;
+        *later += usize::from(timed);
+        *same += usize::from(timed);
         let safe = !job.id.is_empty() && job.id.chars().all(|c| c.is_ascii_digit() || c == '-');
         let last = job.ended.unwrap_or(job.last_output);
         // A record without an end belongs to a job still running, or to one cut short.
         let over = job.ended.is_some() || !alive(job.watcher);
-        if safe && over && now().saturating_sub(last) > KEEP_FOR {
+        if safe && over && !wanted && now().saturating_sub(last) > KEEP_FOR {
             let _ = fs::remove_file(job.path());
         }
     }

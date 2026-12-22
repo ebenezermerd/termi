@@ -1,7 +1,7 @@
 //! Screens that show many programs at once: the star map, a family, and the plain list.
 
 use super::*;
-use crate::{links, scene};
+use crate::{links, plans::Plan, scene};
 
 /// Groups past this many are too small to tell apart.
 const MOST_GROUPS: usize = 12;
@@ -58,7 +58,11 @@ fn group(i: &Item) -> String {
 fn passes(filter: usize, i: &Item, now: u64) -> bool {
     let st = view::state(i, now);
     match filter {
-        0 => st.calls() || matches!(st, State::Quiet | State::Warned | State::Retries),
+        0 => {
+            i.plan.as_ref().is_some_and(Plan::trouble)
+                || st.calls()
+                || matches!(st, State::Quiet | State::Warned | State::Retries)
+        }
         1 => i.running() && i.cpu >= 1.0,
         2 => st == State::Forgotten,
         _ => i.ports.iter().any(|p| p.open),
@@ -292,6 +296,7 @@ impl App {
                     .iter()
                     .find(|p| p.open)
                     .map_or_else(String::new, |p| format!(":{}", p.number)),
+                _ if i.plan.is_some() => "see its runs".into(),
                 _ => view::state(&i, now).word().to_lowercase(),
             };
             let w = (top.width as usize).saturating_sub(fact.len() + 3);

@@ -9,6 +9,7 @@ pub mod job;
 pub mod known;
 pub mod landed;
 pub mod links;
+pub mod plans;
 pub mod procs;
 pub mod progress;
 pub mod question;
