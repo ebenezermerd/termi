@@ -311,10 +311,21 @@ pub fn say(i: &Item, now: u64) -> String {
     };
     let took = |end: u64| long(end.saturating_sub(j.started));
     match state(i, now) {
-        State::Asks => format!(
-            "{what} It is waiting for an answer in the terminal where it runs: {}",
-            j.question.as_deref().unwrap_or("").trim()
+        State::Asks if j.answerable() => format!(
+            "{what} It stopped {} ago to ask you something, and will not go on without you.",
+            long(now.saturating_sub(j.last_output))
         ),
+        State::Asks => {
+            let why = if j.secret {
+                " termi never takes passwords or codes."
+            } else {
+                ""
+            };
+            format!(
+                "{what} It is waiting for an answer in the terminal where it runs: {}{why}",
+                j.question.as_deref().unwrap_or("").trim()
+            )
+        }
         State::Quiet => format!(
             "{what} It has printed nothing for {}, and is barely using the computer.",
             long(now.saturating_sub(j.last_output))

@@ -20,6 +20,28 @@ pub struct Theme {
     pub ink: Color,
     /// Characters instead of braille.
     pub plain: bool,
+    accent_hex: u32,
+    ink_hex: u32,
+    colour: bool,
+    full: bool,
+}
+
+/// Mixes two colours. `share` is how much of `b` there is.
+fn mix(a: u32, b: u32, share: f64) -> u32 {
+    [16, 8, 0].iter().fold(0, |out, s| {
+        let part = |c: u32| f64::from(c >> s & 0xFF);
+        let v = part(a) * (1.0 - share) + part(b) * share;
+        out | (v.round() as u32) << s
+    })
+}
+
+fn paint(hex: u32, colour: bool, full: bool) -> Color {
+    let (r, g, b) = ((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+    match (colour, full) {
+        (false, _) => Color::Reset,
+        (true, true) => Color::Rgb(r, g, b),
+        (true, false) => Color::Indexed(nearest(r, g, b)),
+    }
 }
 
 impl Theme {
@@ -31,14 +53,8 @@ impl Theme {
     }
 
     pub fn with(c: &Config, colour: bool, full: bool) -> Theme {
-        let paint = |hex: u32| {
-            let (r, g, b) = ((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
-            match (colour, full) {
-                (false, _) => Color::Reset,
-                (true, true) => Color::Rgb(r, g, b),
-                (true, false) => Color::Indexed(nearest(r, g, b)),
-            }
-        };
+        let (accent_hex, ink_hex);
+        let paint = |hex: u32| paint(hex, colour, full);
         let paper = c.background == Background::Paper;
         let accent = match (c.accent, paper) {
             (Accent::Violet, false) => 0xA99DF8,
@@ -65,6 +81,7 @@ impl Theme {
                 0x0A0A0B,
             ]
         };
+        (accent_hex, ink_hex) = (accent, ink);
         Theme {
             ground: paint(ground),
             card: paint(card),
@@ -77,6 +94,32 @@ impl Theme {
             accent: paint(accent),
             ink: paint(ink),
             plain: !colour || c.dots == Dots::Plain,
+            accent_hex,
+            ink_hex,
+            colour,
+            full,
+        }
+    }
+
+    /// The same theme turned over: the accent fills the window. For a question that waits.
+    pub fn asking(&self) -> Theme {
+        if !self.colour {
+            return *self;
+        }
+        let paint = |hex: u32| paint(hex, self.colour, self.full);
+        let (a, k) = (self.accent_hex, self.ink_hex);
+        Theme {
+            ground: paint(a),
+            card: paint(a),
+            key: paint(mix(a, 0xFFFFFF, 0.28)),
+            text: paint(k),
+            muted: paint(mix(k, a, 0.12)),
+            dim: paint(mix(a, 0x000000, 0.2)),
+            grey: paint(k),
+            dot: paint(k),
+            accent: paint(k),
+            ink: paint(a),
+            ..*self
         }
     }
 

@@ -1,13 +1,14 @@
 //! The screen: a grid of everything that runs, and a close view of one thing.
 
 use crate::{
-    config::Config,
+    config::{Config, Questions},
     containers::{Container, Watcher},
     forms::{self, Form},
     grid::Grid,
     job,
     known::Kind,
     procs::{self, Item, Scanner},
+    question::{self, Answer, Reply},
     theme::Theme,
     view::{self, State},
 };
@@ -29,7 +30,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     process::{Command, Stdio},
-    sync::mpsc::{channel, Receiver},
+    sync::mpsc::{channel, Receiver, Sender},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -52,6 +53,11 @@ enum Do {
     Browser,
     Page(isize),
     Search,
+    /// Gives the answer with this number.
+    Answer(usize),
+    /// Starts typing an answer.
+    Words,
+    SendWords,
 }
 
 struct Confirm {
@@ -59,6 +65,9 @@ struct Confirm {
     /// Set after the polite request was ignored.
     force: bool,
 }
+
+/// What to tell the user after an answer was given.
+type Outcome = Result<String, String>;
 
 pub struct App {
     config: Config,
@@ -83,6 +92,11 @@ pub struct App {
     docker: Watcher,
     /// Containers whose output is in the picture being drawn.
     reading: HashSet<String>,
+    /// The answer being typed.
+    words: Option<String>,
+    /// The question that was just answered, by item.
+    sent: Option<(String, String)>,
+    results: (Sender<Outcome>, Receiver<Outcome>),
 }
 
 impl App {
@@ -112,6 +126,9 @@ impl App {
             quit: false,
             docker: Watcher::default(),
             reading: HashSet::new(),
+            words: None,
+            sent: None,
+            results: channel(),
         }
     }
 
@@ -143,6 +160,9 @@ impl App {
         }
         self.items = items;
         self.ready = true;
+        if self.asking().is_none() {
+            self.words = None;
+        }
     }
 
     fn item(&self, key: &str) -> Option<&Item> {
@@ -151,6 +171,50 @@ impl App {
 
     fn current(&self) -> Option<&Item> {
         self.item(self.selected.as_deref()?)
+    }
+
+    /// The open item, when it waits for an answer that termi can give.
+    fn asking(&self) -> Option<&job::Job> {
+        let i = self.current().filter(|_| self.focus)?;
+        let j = i.job.as_ref().filter(|j| j.ended.is_none())?;
+        let q = j.question.as_ref().filter(|_| j.answerable())?;
+        let done = self.sent.as_ref();
+        (!done.is_some_and(|(k, s)| *k == i.key && s == q)).then_some(j)
+    }
+
+    fn answer(&mut self, reply: Reply) {
+        let Some(j) = self.asking() else { return };
+        let (id, question) = (j.id.clone(), j.question.clone().unwrap_or_default());
+        let said = match &reply {
+            Reply::Choice(s) => format!("You answered {s}."),
+            Reply::Text(s) if s.is_empty() => "You pressed Return.".into(),
+            Reply::Text(s) => format!("You answered {s}."),
+        };
+        self.sent = self.selected.clone().map(|k| (k, question.clone()));
+        self.words = None;
+        let tell = self.results.0.clone();
+        thread::spawn(move || {
+            let done = question::send(&id, &Answer { question, reply });
+            let _ = tell.send(done.map(|()| said));
+        });
+    }
+
+    /// Reads whether the last answer arrived.
+    fn hear(&mut self) {
+        while let Ok(r) = self.results.1.try_recv() {
+            if r.is_err() {
+                self.sent = None;
+            }
+            self.say(r.unwrap_or_else(|e| e));
+        }
+        // The same question can come again, once the first one is gone.
+        let open = self.sent.as_ref().is_some_and(|(k, q)| {
+            let job = self.item(k).and_then(|i| i.job.as_ref());
+            job.is_some_and(|j| j.question.as_ref() == Some(q))
+        });
+        if !open {
+            self.sent = None;
+        }
     }
 
     fn shown(&self) -> Vec<&Item> {
@@ -265,6 +329,22 @@ impl App {
                 Some(p) => self.launch(format!("http://localhost:{}", p.number).as_ref()),
                 None => self.say("It has no address to open."),
             },
+            Do::Answer(n) => {
+                let choice = self.asking().and_then(|j| j.choices.get(n).cloned());
+                if let Some(name) = choice {
+                    self.answer(Reply::Choice(name));
+                }
+            }
+            Do::Words => {
+                if self.asking().is_some_and(|j| j.typing) {
+                    self.words = Some(String::new());
+                }
+            }
+            Do::SendWords => {
+                if let Some(text) = self.words.take() {
+                    self.answer(Reply::Text(text));
+                }
+            }
             Do::Page(by) => self.page(by),
             Do::Search => {
                 self.focus = false;
@@ -319,6 +399,18 @@ impl App {
             }
             return;
         }
+        if let Some(words) = &mut self.words {
+            match k.code {
+                KeyCode::Esc => self.words = None,
+                KeyCode::Enter => self.act(Do::SendWords),
+                KeyCode::Backspace => {
+                    words.pop();
+                }
+                KeyCode::Char(c) => words.push(c),
+                _ => {}
+            }
+            return;
+        }
         if self.confirm.is_some() {
             match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.act(Do::Stop),
@@ -352,6 +444,8 @@ impl App {
                     self.act(Do::Show(all[(at + 1) % all.len()]));
                 }
             }
+            (KeyCode::Char(c @ '1'..='9'), true) => self.act(Do::Answer(c as usize - '1' as usize)),
+            (KeyCode::Enter, true) => self.act(Do::Words),
             (KeyCode::Char('s'), true) => self.act(Do::AskStop),
             (KeyCode::Char('o'), true) => self.act(Do::Folder),
             (KeyCode::Char('w'), true) => self.act(Do::Browser),
@@ -384,6 +478,16 @@ impl App {
         self.hits.clear();
         self.reading.clear();
         let area = f.area();
+        let usual = self.theme;
+        if self.asking().is_some() && self.config.questions == Questions::Colour {
+            self.theme = usual.asking();
+        }
+        self.paint(f, area);
+        self.theme = usual;
+        self.docker.look_at(std::mem::take(&mut self.reading));
+    }
+
+    fn paint(&mut self, f: &mut Frame, area: Rect) {
         let t = self.theme;
         f.render_widget(Block::new().style(t.on(t.ground)), area);
         if area.width < 24 || area.height < 8 {
@@ -399,7 +503,6 @@ impl App {
             self.everything(f, body);
         }
         self.footer(f, foot);
-        self.docker.look_at(std::mem::take(&mut self.reading));
     }
 
     fn header(&mut self, f: &mut Frame, r: Rect) {
@@ -479,12 +582,29 @@ impl App {
         let (alive, address) = self.current().map_or((false, false), |i| {
             (i.running(), !i.ports.is_empty() && i.kind != Kind::Database)
         });
-        let keys: &[(&str, &str, Option<Do>)] = if self.typing {
+        let (choices, typing) = self
+            .asking()
+            .map_or((0, false), |j| (j.choices.len().min(9), j.typing));
+        let numbers = format!("1 to {choices}");
+        let keys: &[(&str, &str, Option<Do>)] = if self.words.is_some() {
+            &[
+                ("Enter", "send it", Some(Do::SendWords)),
+                ("Esc", "not now", None),
+            ]
+        } else if self.typing {
             &[("Enter", "done", None), ("Esc", "clear", None)]
         } else if self.confirm.is_some() {
             &[
                 ("y", "stop it", Some(Do::Stop)),
                 ("n", "keep it", Some(Do::Keep)),
+            ]
+        } else if choices + usize::from(typing) > 0 {
+            &[
+                (&numbers, "answer", None),
+                ("Enter", "type an answer", Some(Do::Words)),
+                ("a", "answer later", Some(Do::Home)),
+                ("s", "stop", Some(Do::AskStop)),
+                ("q", "quit", None),
             ]
         } else if self.focus {
             &[
@@ -508,7 +628,10 @@ impl App {
         let mut x = 0;
         for (key, what, hit) in keys {
             let w = (key.chars().count() + what.len() + 3) as u16;
-            let useless = (*what == "stop" && !alive) || (*what == "open in browser" && !address);
+            let useless = (*what == "answer" && choices == 0)
+                || (*what == "type an answer" && !typing)
+                || (*what == "stop" && !alive)
+                || (*what == "open in browser" && !address);
             if useless {
                 continue;
             }
@@ -856,6 +979,9 @@ impl App {
             }
             return;
         }
+        if let Some(j) = self.asking().cloned() {
+            return self.choices(f, at, &j);
+        }
         if wide {
             at.text(f, Line::from("Show as").fg(t.muted));
             for v in view::views(i) {
@@ -881,6 +1007,51 @@ impl App {
             let w = (row.width as usize).saturating_sub(14);
             put(f, row, 14, Span::from(cut_start(&v, w)));
         }
+    }
+}
+
+impl App {
+    /// The answers to a question, each with the key that gives it.
+    fn choices(&mut self, f: &mut Frame, mut at: Down, j: &job::Job) {
+        let t = self.theme;
+        let question = j.question.clone().unwrap_or_default();
+        at.text(f, Line::from(question).bold());
+        at.y += 1;
+        for (n, name) in j.choices.iter().enumerate().take(9) {
+            let Some(row) = at.row() else { return };
+            let w = row.width as usize;
+            let text = cut(&format!(" {}  {name}", n + 1), w);
+            put(
+                f,
+                row,
+                0,
+                Span::from(format!("{text:<w$}")).bg(t.key).bold(),
+            );
+            self.hit(row, 0, row.width, Do::Answer(n));
+            // Space between the answers, while there is room for all of them.
+            if at.r.height > at.y + 2 * (j.choices.len() - n) as u16 {
+                at.y += 1;
+            }
+        }
+        if j.choices.len() > 9 {
+            at.text(
+                f,
+                Line::from("There are more in its own window.").fg(t.muted),
+            );
+        }
+        if j.typing {
+            let Some(row) = at.row() else { return };
+            let w = row.width as usize;
+            let text = match &self.words {
+                Some(s) => format!(" {}▏", cut_start(s, w.saturating_sub(2))),
+                None => " Type an answer".into(),
+            };
+            put(f, row, 0, Span::from(format!("{text:<w$}")).bg(t.key));
+            self.hit(row, 0, row.width, Do::Words);
+        }
+        at.y += 1;
+        let how = "Your answer is typed into the program for you.";
+        at.text(f, Line::from(how).fg(t.muted));
     }
 }
 
@@ -1009,6 +1180,7 @@ fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             }
             dirty = true;
         }
+        app.hear();
         if let Some(text) = app.docker.problem() {
             app.stopping.clear();
             app.say(text);
@@ -1139,6 +1311,56 @@ mod tests {
         assert!(a.docker.look_at_now().contains("abc123"));
         press(&mut a, KeyCode::Char('s'));
         assert!(text(&mut a, 132, 40).contains("stays"));
+    }
+
+    fn asking(choices: &[&str], typing: bool, secret: bool) -> App {
+        let mut a = app(0);
+        a.update(vec![item(Some(Job {
+            started: job::now() - 60,
+            last_output: job::now() - 30,
+            question: Some("Which template?".into()),
+            choices: choices.iter().map(|c| c.to_string()).collect(),
+            typing,
+            secret,
+            listens: true,
+            ..Job::default()
+        }))]);
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    #[test]
+    fn a_question_is_answered_with_one_key() {
+        let mut a = asking(&["Plain", "React"], false, false);
+        let shown = text(&mut a, 132, 40);
+        assert!(shown.contains("2  React"));
+        assert!(!shown.contains("Type an answer"));
+        press(&mut a, KeyCode::Char('9'));
+        assert!(a.sent.is_none());
+        press(&mut a, KeyCode::Char('2'));
+        assert_eq!(a.sent.as_ref().unwrap().1, "Which template?");
+        // A second press must not answer again.
+        assert!(a.asking().is_none());
+    }
+
+    #[test]
+    fn words_can_be_typed_without_triggering_keys() {
+        let mut a = asking(&[], true, false);
+        press(&mut a, KeyCode::Enter);
+        for c in "quit".chars() {
+            press(&mut a, KeyCode::Char(c));
+        }
+        assert!(!a.quit);
+        assert!(text(&mut a, 132, 40).contains("quit▏"));
+        press(&mut a, KeyCode::Esc);
+        assert!(a.words.is_none() && a.sent.is_none());
+    }
+
+    #[test]
+    fn a_password_is_left_to_its_own_window() {
+        let mut a = asking(&[], false, true);
+        assert!(a.asking().is_none());
+        assert!(text(&mut a, 132, 40).contains("never takes passwords"));
     }
 
     #[test]
