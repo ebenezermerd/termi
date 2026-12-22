@@ -33,12 +33,24 @@ pub enum Dots {
     Plain,
 }
 
+/// How a question that waits for the user looks when it is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Questions {
+    /// The whole window takes the accent colour.
+    #[default]
+    Colour,
+    /// The window keeps its usual background.
+    Calm,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub accent: Accent,
     pub background: Background,
     pub dots: Dots,
+    pub questions: Questions,
     /// Off holds every drawing still.
     pub movement: bool,
     /// Drawings chosen by the user, by kind of process.
@@ -51,6 +63,7 @@ impl Default for Config {
             accent: Accent::default(),
             background: Background::default(),
             dots: Dots::default(),
+            questions: Questions::default(),
             movement: true,
             views: BTreeMap::new(),
         }

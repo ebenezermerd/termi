@@ -50,6 +50,12 @@ Drawings are made of braille dots, two wide and four high in each character cell
 
 The accent means one of three things: it is happening now, it failed, or it needs you. It is violet unless changed. States are also shown by shape and word, never by colour alone.
 
+## Answering a question
+
+`termi run` keeps a copy of the command's screen in memory, and reads the question and its choices from it. An answer reaches it through a socket in the jobs folder, which only the user can open.
+
+An answer names the question it belongs to, so a late one is refused. For a menu, termi presses the arrow keys, checks that the menu points at the right choice, and only then presses Return. Passwords and codes are never taken: they are recognised by their words and by typing being hidden.
+
 ## Stopping a process
 
 termi asks first and names what will stop. It sends a polite stop signal, only to processes owned by the user, and only after checking that the process number still belongs to the same process.
@@ -57,6 +63,6 @@ termi asks first and names what will stop. It sends a polite stop signal, only t
 ## Order of work
 
 1. The terminal screen with real processes, `termi run`, and the core drawings.
-2. Answering a question from inside termi, showing where finished files landed, and a first run screen.
+2. Answering a question from inside termi (done), showing where finished files landed, and a first run screen.
 3. The remaining drawings and states, families of processes, and the star map for hundreds of processes.
 4. The Mac app for settings.

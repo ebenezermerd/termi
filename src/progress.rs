@@ -23,7 +23,7 @@ static COUNT: LazyLock<Regex> = LazyLock::new(|| {
 static PERCENT: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s?%"));
 static ASKS: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)(\?\s*$|\[y/n\]|\(y/n\)|\(yes/no.*\)|\[yes/no\]|^\s*[?◆]\s+\S|(password|passphrase|username|token|code|continue|press \S+)[^:]{0,40}:\s*$)",
+        r"(?i)(\?\s*$|\[y/n\]|\(y/n\)|\(yes/no.*\)|\[yes/no\]|^\s*[?◆]\s+\S|(password|passphrase|username|token|code|continue|press \S+)[^:]{0,40}:\s*$)|\b(which|what|enter|type|choose|select|pick|provide|name|username|email|number|choice|answer|path|port|url|version|title|description|command|repository|keywords|author|license)\b[^:]*:\s*$|[?:]\s*(\([^()]*\)|\[[^\[\]]*\])\s*$",
     )
 });
 
@@ -261,6 +261,11 @@ mod tests {
             "Overwrite existing files? [y/N]",
             "? Which template should it use?",
             "Password:",
+            "Which name:",
+            "Enter a number:",
+            "Port (3000):",
+            "package name: (harbor-shop)",
+            "Is this OK? (yes)",
             "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
         ] {
             assert!(asks(q), "{q}");
@@ -268,6 +273,8 @@ mod tests {
         for s in [
             "Listening on port 3000",
             "Compiling foo",
+            "Downloading model:",
+            "Tests:",
             "error: not found",
         ] {
             assert!(!asks(s), "{s}");
