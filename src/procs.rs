@@ -5,6 +5,7 @@ use crate::{
     containers::{Condition, Container},
     job::{self, Job},
     known::{self, Kind, SHELLS},
+    landed::{Place, Trail},
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -51,6 +52,8 @@ pub struct Item {
     pub start: u64,
     pub job: Option<Job>,
     pub container: Option<Container>,
+    /// Files that a download started without termi is writing.
+    pub landed: Vec<Place>,
 }
 
 impl Item {
@@ -256,6 +259,7 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 folder,
                 job: job.cloned(),
                 container: None,
+                landed: Vec::new(),
             })
         })
         .collect();
@@ -315,6 +319,7 @@ pub fn add_containers(items: &mut Vec<Item>, found: Vec<Container>, now: u64) {
         start: now.saturating_sub(c.age),
         job: None,
         container: Some(c),
+        landed: Vec::new(),
     }));
     sort(items);
 }
@@ -329,9 +334,7 @@ fn ended(j: &Job, now: u64) -> Option<Item> {
 }
 
 fn without_process(j: &Job) -> Item {
-    let (name, kind) = known::lookup(&j.command)
-        .map(|k| (k.0.to_string(), k.1))
-        .unwrap_or_else(|| known::guess(&j.command, Some(&j.folder)));
+    let (name, kind) = known::describe(&j.command, Some(&j.folder));
     Item {
         key: j.id.clone(),
         pid: j.pid,
@@ -351,6 +354,7 @@ fn without_process(j: &Job) -> Item {
         start: j.started,
         job: Some(j.clone()),
         container: None,
+        landed: Vec::new(),
     }
 }
 
@@ -424,6 +428,7 @@ pub struct Scanner {
     uid: u32,
     ports: HashMap<u32, BTreeSet<Port>>,
     projects: HashMap<PathBuf, Option<String>>,
+    trails: HashMap<String, Trail>,
     round: u32,
 }
 
@@ -435,6 +440,7 @@ impl Default for Scanner {
             uid: unsafe { libc::getuid() },
             ports: HashMap::new(),
             projects: HashMap::new(),
+            trails: HashMap::new(),
             round: 0,
         }
     }
@@ -474,7 +480,26 @@ impl Scanner {
                     .clone();
             }
         }
+        self.follow_downloads(&mut items);
         items
+    }
+
+    /// Downloads started without termi do not say where they write, but the system knows.
+    fn follow_downloads(&mut self, items: &mut [Item]) {
+        self.trails.retain(|k, _| items.iter().any(|i| i.key == *k));
+        for i in items {
+            if i.kind != Kind::Download || i.job.is_some() {
+                continue;
+            }
+            let folder = i.folder.clone().unwrap_or_else(home);
+            let trail = self
+                .trails
+                .entry(i.key.clone())
+                .or_insert_with(|| Trail::new(&[], i.kind, &folder, i.start));
+            let pids: Vec<u32> = i.members.iter().map(|m| m.0).collect();
+            trail.watch(&pids);
+            i.landed = trail.places();
+        }
     }
 
     fn raw(&self) -> Vec<Raw> {

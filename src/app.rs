@@ -7,6 +7,7 @@ use crate::{
     grid::Grid,
     job,
     known::Kind,
+    landed::Place,
     procs::{self, Item, Scanner},
     question::{self, Answer, Reply},
     theme::Theme,
@@ -28,6 +29,7 @@ use ratatui::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    ffi::OsStr,
     io,
     process::{Command, Stdio},
     sync::mpsc::{channel, Receiver, Sender},
@@ -315,12 +317,18 @@ impl App {
                 }
             }
             Do::Keep => self.confirm = None,
-            Do::Folder => match self.current().and_then(|i| i.folder.clone()) {
-                Some(f) => self.launch(f.as_os_str()),
-                None => self.say("Its folder is not known."),
-            },
+            Do::Folder => {
+                let Some(i) = self.current() else { return };
+                match (view::places(i).first().cloned(), i.folder.clone()) {
+                    (Some(p), _) => self.reveal(&p),
+                    (None, Some(f)) => self.launch(&[f.as_os_str()]),
+                    (None, None) => self.say("Its folder is not known."),
+                }
+            }
             Do::Browser => match self.current().and_then(|i| i.ports.first().copied()) {
-                Some(p) => self.launch(format!("http://localhost:{}", p.number).as_ref()),
+                Some(p) => {
+                    self.launch(&[format!("http://localhost:{}", p.number).as_ref()]);
+                }
                 None => self.say("It has no address to open."),
             },
             Do::Answer(n) => {
@@ -352,20 +360,30 @@ impl App {
         }
     }
 
-    fn launch(&mut self, target: &std::ffi::OsStr) {
+    /// Shows a file in its folder, with the file itself selected where the system can.
+    fn reveal(&mut self, p: &Place) {
+        if p.size.is_some() && cfg!(target_os = "macos") {
+            self.launch(&["-R".as_ref(), p.path.as_os_str()]);
+        } else {
+            self.launch(&[view::place(p).as_os_str()]);
+        }
+    }
+
+    fn launch(&mut self, target: &[&OsStr]) {
         let program = if cfg!(target_os = "macos") {
             "open"
         } else {
             "xdg-open"
         };
         let done = Command::new(program)
-            .arg(target)
+            .args(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         if !done.is_ok_and(|s| s.success()) {
-            self.say(format!("Could not open {}.", target.to_string_lossy()));
+            let what = target.last().map(|t| t.to_string_lossy().into_owned());
+            self.say(format!("Could not open {}.", what.unwrap_or_default()));
         }
     }
 
@@ -582,6 +600,7 @@ impl App {
         let (alive, address) = self.current().map_or((false, false), |i| {
             (i.running(), !i.ports.is_empty() && i.kind != Kind::Database)
         });
+        let landed = self.current().is_some_and(|i| !view::places(i).is_empty());
         let (choices, typing) = self
             .asking()
             .map_or((0, false), |j| (j.choices.len().min(9), j.typing));
@@ -612,7 +631,15 @@ impl App {
                 ("← →", "next", None),
                 ("v", "change view", None),
                 ("s", "stop", Some(Do::AskStop)),
-                ("o", "open folder", Some(Do::Folder)),
+                (
+                    "o",
+                    if landed {
+                        "show the file"
+                    } else {
+                        "open folder"
+                    },
+                    Some(Do::Folder),
+                ),
                 ("w", "open in browser", Some(Do::Browser)),
                 ("q", "quit", None),
             ]
@@ -784,10 +811,17 @@ impl App {
             &format!("{}, by {}", i.kind.words(), i.by),
             (inner.width as usize).saturating_sub(side.len() + 1),
         );
-        let what = if i.by == "Not known" {
-            i.kind.words().to_string()
-        } else {
-            what
+        let over = view::state(i, now) == State::Done;
+        let what = match view::places(i).first().filter(|_| over) {
+            Some(p) => {
+                let w = (inner.width as usize).saturating_sub(side.len() + 10);
+                format!(
+                    "Saved in {}",
+                    cut_start(&view::tidy_path(view::place(p)), w)
+                )
+            }
+            None if i.by == "Not known" => i.kind.words().to_string(),
+            None => what,
         };
         put(f, line(bottom), 0, Span::from(what).fg(t.muted));
         put(

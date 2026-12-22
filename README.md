@@ -39,7 +39,7 @@ The command behaves as it always does. termi passes its output, your typing and 
 | `v` | Change the drawing. termi remembers it for that kind of process |
 | `s` | Stop it. termi always asks first |
 | `1` to `9` | Answer a question it asks. `Enter` lets you type an answer, `d` leaves its default |
-| `o` | Open its folder |
+| `o` | Show the file it saved, or open its folder |
 | `w` | Open its address in the browser |
 | `a` | Back to everything |
 | `q` | Quit |
@@ -47,6 +47,7 @@ The command behaves as it always does. termi passes its output, your typing and 
 ## What termi can see
 
 * **Started with `termi run`:** output, progress, questions, errors and how long it took.
+* **Where files went:** a download or a script started with `termi run` says what it saved and where, even when the command itself does not. For downloads that were already running, termi shows the folder they write to.
 * **Already running:** CPU, memory, folder, ports, who started it and for how long.
 * **Docker containers:** CPU, memory, ports, health, output, and whether one keeps restarting. Tested with OrbStack. Docker Desktop, Colima and Podman offer the same socket and should work too.
 

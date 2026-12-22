@@ -56,6 +56,10 @@ The accent means one of three things: it is happening now, it failed, or it need
 
 An answer names the question it belongs to, so a late one is refused. For a menu, termi presses the arrow keys, checks that the menu points at the right choice, and only then presses Return. Passwords and codes are never taken: they are recognised by their words and by typing being hidden.
 
+## Finding where files landed
+
+Many commands never say where they saved something. termi combines three hints: the command's arguments, its output, and the files that the command and its helpers are seen writing. The system identifies a file by a number that stays the same when it is renamed, so a download that gets its real name at the end is still found. A place is only shown when it exists and changed after the command started.
+
 ## Stopping a process
 
 termi asks first and names what will stop. It sends a polite stop signal, only to processes owned by the user, and only after checking that the process number still belongs to the same process.
@@ -63,6 +67,6 @@ termi asks first and names what will stop. It sends a polite stop signal, only t
 ## Order of work
 
 1. The terminal screen with real processes, `termi run`, and the core drawings.
-2. Answering a question from inside termi (done), showing where finished files landed, and a first run screen.
+2. Answering a question from inside termi (done), showing where finished files landed (done), and a first run screen.
 3. The remaining drawings and states, families of processes, and the star map for hundreds of processes.
 4. The Mac app for settings.
