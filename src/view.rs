@@ -52,11 +52,7 @@ pub fn state(i: &Item, now: u64) -> State {
     if j.question.is_some() {
         return State::Asks;
     }
-    let serves = matches!(
-        i.kind,
-        Kind::Server | Kind::Database | Kind::Watcher | Kind::Tunnel | Kind::Editor
-    );
-    if serves {
+    if stays(i.kind) {
         State::Running
     } else if now.saturating_sub(j.last_output) > QUIET && i.cpu < 1.0 {
         State::Quiet
@@ -65,11 +61,24 @@ pub fn state(i: &Item, now: u64) -> State {
     }
 }
 
+/// Kinds that run until they are stopped.
+fn stays(k: Kind) -> bool {
+    matches!(
+        k,
+        Kind::Server | Kind::Database | Kind::Watcher | Kind::Tunnel | Kind::Editor
+    )
+}
+
+/// How far it is. A server that once printed "100%" is not a job that is done.
+fn progress(i: &Item) -> Option<&Progress> {
+    i.job.as_ref()?.progress.as_ref().filter(|_| !stays(i.kind))
+}
+
 /// The drawings that make sense for an item. The first is the default.
 pub fn views(i: &Item) -> Vec<Form> {
     use Form::*;
     let job = i.job.as_ref();
-    match job.and_then(|j| j.progress.as_ref()) {
+    match progress(i) {
         Some(Progress::Steps { .. }) => vec![Layers, Ring, Number, Log],
         Some(Progress::Bytes { .. }) => vec![Capsule, Fill, Spiral, Ring, Number, Log],
         Some(Progress::Percent(_)) => vec![Spiral, Fill, Ring, Capsule, Number, Log],
@@ -103,7 +112,7 @@ pub fn form(i: &Item, config: &Config) -> Form {
 
 pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
     let st = state(i, now);
-    let progress = i.job.as_ref().and_then(|j| j.progress.clone());
+    let progress = progress(i).cloned();
     let (big, big_note) = match &progress {
         Some(Progress::Steps { now, total }) => (
             now.to_string(),
@@ -151,7 +160,7 @@ pub fn mood(i: &Item, now: u64) -> Option<Mood> {
 /// Seconds left, once enough is done to tell.
 fn left(i: &Item, now: u64) -> Option<u64> {
     let j = i.job.as_ref()?;
-    let p = j.progress.as_ref()?;
+    let p = progress(i)?;
     let (since, had) = j.first?;
     let (q, spent) = (p.share(), now.saturating_sub(since));
     let steps = matches!(p, Progress::Steps { .. });
@@ -202,7 +211,7 @@ pub fn side(i: &Item, now: u64) -> String {
     if let Some(j) = job.filter(|j| j.ended.is_some()) {
         return format!("{} ago", short(now.saturating_sub(j.ended.unwrap_or(now))));
     }
-    match job.and_then(|j| j.progress.as_ref()) {
+    match progress(i) {
         Some(Progress::Steps { now, total }) => format!("{now} of {total}"),
         Some(p) => format!("{}%", (p.share() * 100.0).floor()),
         None => match i.ports.first() {
@@ -214,7 +223,7 @@ pub fn side(i: &Item, now: u64) -> String {
 
 /// The line above the drawing in the focus view.
 pub fn caption(i: &Item, form: Form) -> String {
-    match i.job.as_ref().and_then(|j| j.progress.as_ref()) {
+    match progress(i) {
         Some(Progress::Count { done, total, unit }) => {
             let unit = if unit.is_empty() { "done" } else { unit };
             format!("{done} of {total} {unit}")
@@ -403,5 +412,8 @@ pub mod tests {
         c.views.insert("install".into(), Form::Spiral);
         assert_eq!(form(&item(Some(job(5.0))), &c), Form::Spiral);
         assert_eq!(form(&item(None), &c), Form::Pulse);
+        let mut server = item(Some(job(5.0)));
+        server.kind = Kind::Server;
+        assert_eq!(form(&server, &c), Form::Wave);
     }
 }
