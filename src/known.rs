@@ -103,6 +103,7 @@ const KNOWN: &[(&str, &str, &str, Kind)] = &[
     ("xcodebuild", "", "Xcode build", Kind::Build),
     ("go", "build", "Go build", Kind::Build),
     ("go", "test", "Go tests", Kind::Test),
+    ("docker", "compose", "Docker Compose", Kind::Watcher),
     ("docker", "build", "Docker build", Kind::Build),
     ("docker", "pull", "Docker download", Kind::Download),
     ("tsc", "-w", "TypeScript", Kind::Watcher),
