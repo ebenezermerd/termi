@@ -110,10 +110,14 @@ fn role(p: &Raw) -> Role {
         "/Contents/Developer/",
         "/Library/Developer/CommandLineTools/",
         "/Library/Frameworks/Python.framework/",
+        "/Library/Java/",
     ]
     .iter()
     .any(|s| exe.contains(s));
-    let hidden = !tool && (bundled || system.iter().any(|s| exe.starts_with(s)));
+    // A server or database counts even when an app brings it along.
+    let serves =
+        known::lookup(&p.command).is_some_and(|k| matches!(k.1, Kind::Server | Kind::Database));
+    let hidden = !tool && !serves && (bundled || system.iter().any(|s| exe.starts_with(s)));
     if hidden || p.command.is_empty() {
         return Role::App;
     }
@@ -247,7 +251,21 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
         })
         .collect();
 
-    items.extend(jobs.iter().filter_map(|j| ended(j, now)));
+    // Between the end of a command and its last record, the job is still there.
+    let closing = |j: &Job| {
+        j.ended.is_none()
+            && !by_pid.contains_key(&j.pid)
+            && by_pid
+                .get(&j.watcher)
+                .is_some_and(|w| roles[&w.pid] == Role::Own)
+    };
+    items.extend(jobs.iter().filter_map(|j| {
+        if closing(j) {
+            Some(without_process(j))
+        } else {
+            ended(j, now)
+        }
+    }));
     items.sort_by(|a, b| {
         order(a)
             .cmp(&order(b))
@@ -263,10 +281,14 @@ fn ended(j: &Job, now: u64) -> Option<Item> {
     if ago > if j.failed() { 7200 } else { 1800 } {
         return None;
     }
+    Some(without_process(j))
+}
+
+fn without_process(j: &Job) -> Item {
     let (name, kind) = known::lookup(&j.command)
         .map(|k| (k.0.to_string(), k.1))
         .unwrap_or_else(|| known::guess(&j.command, Some(&j.folder)));
-    Some(Item {
+    Item {
         key: j.id.clone(),
         pid: j.pid,
         members: Vec::new(),
@@ -284,7 +306,7 @@ fn ended(j: &Job, now: u64) -> Option<Item> {
         memory: 0,
         start: j.started,
         job: Some(j.clone()),
-    })
+    }
 }
 
 /// What needs the user comes first, background tools last.
@@ -566,6 +588,7 @@ mod tests {
     #[test]
     fn developer_tools_in_system_folders_are_shown() {
         for exe in [
+            "/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home/bin/java",
             "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
             "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
         ] {
@@ -573,6 +596,9 @@ mod tests {
             p.exe = Some(exe.into());
             assert_eq!(role(&p), Role::Normal, "{exe}");
         }
+        let mut p = raw(5, 1, "postgres -D data");
+        p.exe = Some("/Applications/Postgres.app/Contents/Versions/17/bin/postgres".into());
+        assert_eq!(role(&p), Role::Normal);
     }
 
     #[test]
@@ -592,6 +618,11 @@ mod tests {
         let items = fold(&all, std::slice::from_ref(&job), 101);
         assert_eq!(items.len(), 1);
         assert!(items[0].job.is_some());
+        // The command is gone, but termi run has not written the end yet.
+        let mut job = job;
+        job.watcher = 7;
+        assert_eq!(fold(&all[..1], std::slice::from_ref(&job), 101).len(), 1);
+        assert!(fold(&[], std::slice::from_ref(&job), 101).is_empty());
         // Another process that was given the same number is not this job.
         let mut other = all;
         other[1].start = 900;
