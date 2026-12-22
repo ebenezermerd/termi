@@ -995,6 +995,16 @@ pub enum Mood {
     Restarts,
     /// It runs, but reports that something is wrong.
     Warns,
+    /// It started a moment ago and is not ready yet.
+    Starting,
+    /// It waits before it tries again. Holds the share of the wait that is left.
+    Retries(f64),
+    /// It finished, with warnings.
+    Warned,
+    /// It could not start because something is in its way.
+    Blocked,
+    /// It has run for days and done nearly nothing.
+    Forgotten,
     /// It finished. Holds the time it took and how many frames ago that was.
     Done(String, f64),
 }
@@ -1008,6 +1018,11 @@ impl Mood {
             Mood::Failed => "It broke off here. Its last lines are under Log.",
             Mood::Restarts => "It keeps falling apart and starting again.",
             Mood::Warns => "It runs, but its own health check fails.",
+            Mood::Starting => "It is running, but not ready yet.",
+            Mood::Retries(_) => "The bar is the time until it tries again.",
+            Mood::Warned => "It worked. The marks stand for its warnings.",
+            Mood::Blocked => "Something else is in its way.",
+            Mood::Forgotten => "It gathers cobwebs. It has done nearly nothing for days.",
             Mood::Done(..) => "Finished. The number is how long it took.",
         }
     }
@@ -1114,7 +1129,101 @@ pub fn apply(mood: &Mood, g: &mut Grid, f: f64) {
                 stays.then_some((x + a.cos() * d, y + a.sin() * d, level))
             });
         }
-        Mood::Warns => {
+        Mood::Starting => {
+            let u = (f * 0.9) % (w + 14.0);
+            g.remap(|x, y, _| {
+                let d = u - x;
+                let level = match d {
+                    d if (0.0..2.0).contains(&d) => ACCENT,
+                    d if (2.0..9.0).contains(&d) => DOT,
+                    d if (9.0..14.0).contains(&d) => SOFT,
+                    _ => FAINT,
+                };
+                Some((x, y, level))
+            });
+            for y in (0..g.h).step_by(2) {
+                g.put(u, y as f64, ACCENT);
+            }
+        }
+        Mood::Retries(left) => {
+            let b = if big { 10.0 } else { 5.0 };
+            g.remap(|x, y, l| {
+                // Every strip slips sideways, like a picture that lost its signal.
+                let r = noise((y / b).floor(), (f / 7.0).floor());
+                let slip = if r < 0.45 {
+                    0.0
+                } else {
+                    ((r - 0.7) * w * 0.42).round()
+                };
+                let level = match l {
+                    FAINT => FAINT,
+                    _ if slip != 0.0 => SOFT,
+                    _ => DOT,
+                };
+                ((y - cy).abs() > 4.0).then_some((x + slip, y, level))
+            });
+            let n = 9;
+            for i in 0..n {
+                let on = f64::from(i) < left * f64::from(n);
+                let x = cx + f64::from(i * 4 - n * 2);
+                g.block(x, cy, 2, 2, if on { ACCENT } else { FAINT });
+            }
+        }
+        Mood::Blocked => {
+            let wall = (w * 0.64).round();
+            g.remap(|x, y, l| {
+                if x < wall && l > FAINT {
+                    let nx = wall - 2.0 - (1.0 - x / wall).powf(1.7) * (wall - 2.0);
+                    Some((nx, y, DOT))
+                } else {
+                    (x > wall + 3.0).then_some((x, y, FAINT))
+                }
+            });
+            for y in 0..g.h {
+                for i in 0..2 {
+                    if (y + i) % 6 != 5 {
+                        g.put(wall + i as f64, y as f64, ACCENT);
+                    }
+                }
+            }
+        }
+        Mood::Forgotten => {
+            let size = (w * 0.5).min(h * 0.95);
+            g.remap(|x, y, l| {
+                let web = x.hypot(y / 0.95) < size + 2.0;
+                let stays = !web && noise(x * 3.0 + y * 13.0, 9.0) >= 0.42;
+                stays.then_some((x, y, l.min(SOFT)))
+            });
+            let spokes = [0.04f64, 0.42, 0.8, 1.17, 1.53];
+            let at = |a: f64, q: f64| (a.cos() * size * q, a.sin() * size * q * 0.95);
+            for a in spokes {
+                g.line((0.0, 0.0), at(a, 1.0), SOFT, if big { 1 } else { 2 });
+            }
+            let rings: &[f64] = if big {
+                &[0.28, 0.46, 0.64, 0.82, 1.0]
+            } else {
+                &[0.42, 0.72, 1.0]
+            };
+            for q in rings {
+                for s in spokes.windows(2) {
+                    let mid = at((s[0] + s[1]) / 2.0, q * 0.86);
+                    g.line(at(s[0], *q), mid, DOT, 1);
+                    g.line(mid, at(s[1], *q), DOT, 1);
+                }
+            }
+            // The spider hangs next to its web.
+            let sx = (size * 1.12).round();
+            let sy = (h * 0.5 + (f * 0.05).sin() * h * 0.12).round();
+            g.line((sx, 0.0), (sx, sy), SOFT, 2);
+            g.block(sx - 1.0, sy, 3, 3, DOT);
+            for d in [-3.0, 3.0] {
+                g.put(sx + d, sy - 1.0, DOT);
+                g.put(sx + d * 0.67, sy, DOT);
+                g.put(sx + d * 0.67, sy + 2.0, DOT);
+                g.put(sx + d, sy + 3.0, DOT);
+            }
+        }
+        Mood::Warns | Mood::Warned => {
             g.remap(|x, y, _| Some((x, y, DOT)));
             let r = if big { 9.0 } else { 5.0 };
             let q = if big { 2 } else { 1 };
@@ -1222,6 +1331,11 @@ mod tests {
             Some(Mood::Failed),
             Some(Mood::Restarts),
             Some(Mood::Warns),
+            Some(Mood::Starting),
+            Some(Mood::Retries(0.5)),
+            Some(Mood::Warned),
+            Some(Mood::Blocked),
+            Some(Mood::Forgotten),
             Some(Mood::Done("1:48".into(), 5.0)),
             Some(Mood::Done("1:48".into(), 99.0)),
         ];

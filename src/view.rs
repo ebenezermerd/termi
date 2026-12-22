@@ -14,6 +14,11 @@ use std::{cmp::Ordering, path::Path};
 
 /// Silence longer than this counts as quiet, unless the job is a server.
 const QUIET: u64 = 5 * 60;
+/// A server without a port is still starting for this long.
+const SETTLING: u64 = 60;
+const FORGOTTEN: u64 = 3 * 86_400;
+/// The exit code of a command that was killed, which it cannot prevent.
+const FORCED: i32 = 137;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -26,6 +31,13 @@ pub enum State {
     Restarts,
     Unhealthy,
     Paused,
+    Starting,
+    Retries,
+    Warned,
+    Blocked,
+    /// Ended by force, from outside.
+    Killed,
+    Forgotten,
 }
 
 impl State {
@@ -40,18 +52,32 @@ impl State {
             State::Restarts => "Restarting",
             State::Unhealthy => "Unhealthy",
             State::Paused => "Paused",
+            State::Starting => "Starting",
+            State::Retries => "Trying again",
+            State::Warned => "Has warnings",
+            State::Blocked => "Blocked",
+            State::Killed => "Forced to stop",
+            State::Forgotten => "Forgotten?",
         }
     }
 
     pub fn live(self) -> bool {
-        matches!(self, State::Running | State::Working | State::Unhealthy)
+        matches!(
+            self,
+            State::Running | State::Working | State::Unhealthy | State::Starting
+        )
     }
 
     /// States that use the accent, because they need the user.
     pub fn calls(self) -> bool {
         matches!(
             self,
-            State::Asks | State::Failed | State::Restarts | State::Unhealthy
+            State::Asks
+                | State::Failed
+                | State::Restarts
+                | State::Unhealthy
+                | State::Blocked
+                | State::Killed
         )
     }
 }
@@ -67,25 +93,56 @@ pub fn state(i: &Item, now: u64) -> State {
         };
     }
     let Some(j) = &i.job else {
-        return State::Running;
+        return lasting(i, now);
     };
     if j.ended.is_some() {
-        return if j.failed() {
-            State::Failed
-        } else {
-            State::Done
+        return match j.exit {
+            Some(FORCED) => State::Killed,
+            _ if j.failed() && j.signs.taken.is_some() => State::Blocked,
+            _ if j.failed() => State::Failed,
+            _ if j.signs.warnings > 0 => State::Warned,
+            _ => State::Done,
         };
     }
     if j.question.is_some() {
         return State::Asks;
     }
-    if stays(i.kind) || !j.signs.screen.is_empty() {
+    if retry(j, now).is_some() {
+        State::Retries
+    } else if stays(i.kind) {
+        lasting(i, now)
+    } else if !j.signs.screen.is_empty() {
         State::Running
     } else if now.saturating_sub(j.last_output) > QUIET && i.cpu < 1.0 {
         State::Quiet
     } else {
         State::Working
     }
+}
+
+/// The state of something that has no end of its own.
+fn lasting(i: &Item, now: u64) -> State {
+    let age = now.saturating_sub(i.start);
+    let serves = matches!(i.kind, Kind::Server | Kind::Database);
+    if serves && i.ports.is_empty() && age < SETTLING {
+        State::Starting
+    } else if idle(i, age) {
+        State::Forgotten
+    } else {
+        State::Running
+    }
+}
+
+/// Whether it has been there for days and has hardly used the processor in all that time.
+fn idle(i: &Item, age: u64) -> bool {
+    age >= FORGOTTEN && i.kind != Kind::Assistant && i.cpu < 1.0 && i.work < age / 2
+}
+
+/// Seconds until it tries again, and how long the wait is.
+fn retry(j: &Job, now: u64) -> Option<(u64, u64)> {
+    let r = j.signs.retry.as_ref()?;
+    let left = (r.at + r.wait).checked_sub(now)?;
+    j.ended.is_none().then_some((left, r.wait))
 }
 
 /// Kinds that run until they are stopped.
@@ -216,8 +273,8 @@ pub fn facts(i: &Item, history: &[f32], now: u64) -> Facts {
         big_note,
         left: left(i, now).map(clock),
         live: st.live(),
-        failed: st == State::Failed,
-        finished: st == State::Done,
+        failed: matches!(st, State::Failed | State::Killed | State::Blocked),
+        finished: matches!(st, State::Done | State::Warned),
         parts: signs.map_or_else(Vec::new, |s| s.parts.iter().map(|p| p.1).collect()),
         values: metric.map_or_else(Vec::new, |m| m.values.iter().copied().collect()),
         value_name: metric.map_or_else(String::new, |m| m.name.replace('_', " ")),
@@ -269,12 +326,20 @@ pub fn mood(i: &Item, now: u64) -> Option<Mood> {
         (_, State::Restarts) => return Some(Mood::Restarts),
         (_, State::Unhealthy) => return Some(Mood::Warns),
         (None, State::Failed) => return Some(Mood::Failed),
+        (_, State::Starting) => return Some(Mood::Starting),
+        (_, State::Forgotten) => return Some(Mood::Forgotten),
         (job, _) => job.as_ref()?,
     };
     Some(match state(i, now) {
         State::Asks => Mood::Asks,
         State::Quiet => Mood::Quiet(short(now.saturating_sub(j.last_output))),
-        State::Failed => Mood::Failed,
+        State::Failed | State::Killed => Mood::Failed,
+        State::Blocked => Mood::Blocked,
+        State::Warned => Mood::Warned,
+        State::Retries => {
+            let (left, wait) = retry(j, now)?;
+            Mood::Retries(left as f64 / wait as f64)
+        }
         State::Done => {
             let ended = j.ended.unwrap_or(now);
             let age = now.saturating_sub(ended) as f64 * 9.0;
@@ -350,6 +415,9 @@ pub fn side(i: &Item, now: u64) -> String {
         if let Some(n) = waiting(j) {
             return format!("{n} waiting");
         }
+    }
+    if let Some((left, _)) = job.and_then(|j| retry(j, now)) {
+        return format!("in {}", short(left));
     }
     match progress(i) {
         Some(Progress::Steps { now, total }) => format!("{now} of {total}"),
@@ -452,6 +520,14 @@ pub fn say(i: &Item, now: u64) -> String {
         };
         return format!("{} container{place}. {more}", i.kind.words());
     }
+    if state(i, now) == State::Forgotten {
+        return format!(
+            "{what} It has been running for {} and used the processor for {} in all that time. You may have forgotten it. Stopping it frees {}.",
+            long(now.saturating_sub(i.start)),
+            long(i.work / 1000),
+            size(i.memory as f64)
+        );
+    }
     let Some(j) = &i.job else {
         let more = match i.kind {
             Kind::Server | Kind::Database if i.ports.is_empty() => {
@@ -483,7 +559,28 @@ pub fn say(i: &Item, now: u64) -> String {
             "{what} It has printed nothing for {}, and is barely using the computer.",
             long(now.saturating_sub(j.last_output))
         ),
-        State::Failed | State::Done if results(j).is_some() => {
+        State::Retries => format!(
+            "{what} Something did not work, so it waits and tries again in {}.",
+            long(retry(j, now).map_or(0, |r| r.0))
+        ),
+        State::Blocked => {
+            match (j.wanted_port(), &i.rival) {
+                (Some(port), Some(name)) => format!(
+                    "{what} It could not start, because {name} has port {port}. Stop {name} or give this one another port."
+                ),
+                (Some(port), None) => format!(
+                    "{what} It could not start, because port {port} was taken. Nothing termi can see has that port now, so starting it again may work."
+                ),
+                (None, _) => format!(
+                    "{what} It could not start, because another program had the port it needs. Its last lines are under Log."
+                ),
+            }
+        }
+        State::Killed => format!(
+            "{what} It was forced to stop after {}. The computer does this when memory runs out, but a person or another program can do it too.",
+            took(j.ended.unwrap_or(now))
+        ),
+        State::Failed | State::Done | State::Warned if results(j).is_some() => {
             let r = results(j).cloned().unwrap_or_default();
             let all = format!("It checked {} {}s in", r.total, r.unit);
             let end = match r.bad {
@@ -498,11 +595,18 @@ pub fn say(i: &Item, now: u64) -> String {
             took(j.ended.unwrap_or(now)),
             j.exit.unwrap_or(1)
         ),
-        State::Done => format!(
-            "{what} It finished in {}.{}",
-            took(j.ended.unwrap_or(now)),
-            saved(places(i))
-        ),
+        State::Done | State::Warned => {
+            let warned = match j.signs.warnings {
+                0 => String::new(),
+                1 => " It gave one warning, which is under Log.".into(),
+                n => format!(" It gave {n} warnings. The latest are under Log."),
+            };
+            format!(
+                "{what} It finished in {}.{}{warned}",
+                took(j.ended.unwrap_or(now)),
+                saved(places(i))
+            )
+        }
         _ => match left(i, now) {
             Some(s) => format!("{what} About {} left at this pace.", long(s)),
             None if !i.ports.is_empty() => format!("{what} {}", reach(i)),
@@ -630,6 +734,8 @@ pub mod tests {
             job,
             container: None,
             landed: Vec::new(),
+            work: 1000,
+            rival: None,
         }
     }
 
@@ -727,6 +833,51 @@ pub mod tests {
         assert!(!views(&i).contains(&Form::Stars));
         assert!(!caption(&i, Form::Stars).contains("good"));
         assert!(say(&i, 110).contains("with error 1"));
+    }
+
+    #[test]
+    fn the_rarer_states_need_proof() {
+        let ended = |code, change: &dyn Fn(&mut Job)| {
+            let mut j = job(5.0);
+            j.ended = Some(150);
+            j.exit = Some(code);
+            change(&mut j);
+            item(Some(j))
+        };
+        let taken = |j: &mut Job| j.signs.taken = Some(3000);
+        assert_eq!(state(&ended(137, &|_| {}), 160), State::Killed);
+        assert_eq!(state(&ended(1, &taken), 160), State::Blocked);
+        // It found another port and went on.
+        assert_eq!(state(&ended(0, &taken), 160), State::Done);
+        assert_eq!(
+            state(&ended(0, &|j| j.signs.warnings = 2), 160),
+            State::Warned
+        );
+        let mut i = ended(1, &taken);
+        assert!(say(&i, 160).contains("port 3000 was taken"));
+        i.rival = Some("Vite".into());
+        assert!(say(&i, 160).contains("Vite has port 3000"));
+
+        let mut j = job(5.0);
+        j.signs.retry = Some(crate::signs::Retry { at: 150, wait: 8 });
+        let i = item(Some(j));
+        assert_eq!(state(&i, 152), State::Retries);
+        assert_eq!(side(&i, 152), "in 6s");
+        assert_eq!(state(&i, 159), State::Working);
+    }
+
+    #[test]
+    fn servers_start_and_old_ones_are_forgotten() {
+        let mut i = item(None);
+        i.kind = Kind::Server;
+        i.cpu = 0.0;
+        assert_eq!(state(&i, 110), State::Starting);
+        assert_eq!(state(&i, 200), State::Running);
+        let later = 100 + 9 * 86_400;
+        assert_eq!(state(&i, later), State::Forgotten);
+        assert!(say(&i, later).contains("9 days"));
+        i.work = 86_400_000;
+        assert_eq!(state(&i, later), State::Running);
     }
 
     #[test]

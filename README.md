@@ -67,6 +67,15 @@ With `termi run`, some jobs get a drawing of their own:
 
 Connections such as `ssh` are drawn as a **Tunnel**.
 
+### What the words on a card mean
+
+* **Starting:** a server that has no port yet, during its first minute.
+* **Trying again:** it said when its next try is, and termi counts down.
+* **Blocked:** it could not start because its port was taken. termi names the program that has it.
+* **Has warnings:** it worked, and it printed warnings.
+* **Forced to stop:** something killed it. The computer does this when memory runs out.
+* **Forgotten?:** it has run for three days or more and has hardly used the processor.
+
 When a command started with `termi run` asks something, you can answer it from termi. Answers are typed into the command for you. termi never takes passwords or codes: those stay in the command's own window.
 
 Nothing leaves your computer. Records of jobs hold their recent output, stay in `~/.local/state/termi`, can be read only by you, and are removed after a day, the next time you use `termi run`.

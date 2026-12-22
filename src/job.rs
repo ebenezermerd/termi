@@ -100,6 +100,21 @@ impl Job {
         fs::rename(next, self.path())
     }
 
+    /// The port it could not get. When it did not say, its own command may.
+    pub fn wanted_port(&self) -> Option<u16> {
+        match self.signs.taken? {
+            0 => {
+                let named = |a: &String| {
+                    let end = a.rsplit(['=', ':']).next().unwrap_or(a);
+                    let digits = end.trim_start_matches("-p");
+                    digits.parse().ok().filter(|p| *p >= 80)
+                };
+                self.command.iter().skip(1).find_map(named)
+            }
+            p => Some(p),
+        }
+    }
+
     pub fn failed(&self) -> bool {
         self.exit.is_some_and(|c| c != 0)
     }

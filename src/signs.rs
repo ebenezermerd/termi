@@ -24,8 +24,26 @@ pub struct Signs {
     pub bursts: usize,
     /// When the latest ones were, in milliseconds.
     pub woke: VecDeque<u64>,
+    /// When it will try again, after something did not work.
+    pub retry: Option<Retry>,
+    /// Warnings it counted, or the lines that were one.
+    pub warnings: usize,
+    /// It said the number itself, so lines are no longer counted.
+    pub counted: bool,
+    /// The start of a message about trying again that goes on in the next line.
+    #[serde(skip)]
+    unfinished: String,
+    /// A port it wanted and could not have, or 0 when it did not say which.
+    pub taken: Option<u16>,
     /// The screen of a program that fills its window.
     pub screen: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Retry {
+    /// When it said so, in seconds.
+    pub at: u64,
+    pub wait: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -99,6 +117,23 @@ static WAITING: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+static RETRY: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:retry(?:ing)?|try(?:ing)? again|reconnect(?:ing)?)\b.{0,60}?\b(?:in|after)\s+(\d+)(?:\.\d+)?\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)\b",
+    )
+});
+static UNFINISHED: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(?:retry|try again|reconnect)\b[^.]{0,40}$"));
+static WARNINGS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(\d+)\s+warnings?\b"));
+static WARNING: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)^\s*(?:npm |yarn )?\[?(?:warning|warn)\b"));
+static TAKEN: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:EADDRINUSE|address already in use|port is already (?:in use|allocated)|port \d+ is (?:already )?(?:in use|taken|allocated))\b",
+    )
+});
+static PORT: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:\bport[ :=]+|:)(\d{2,5})\b"));
+
 fn bytes(n: &str, unit: &str) -> Option<f64> {
     let power = match unit.chars().next()?.to_ascii_lowercase() {
         'k' => 1,
@@ -128,6 +163,8 @@ impl Signs {
         self.report = None;
         self.parts.clear();
         self.together = false;
+        self.warnings = 0;
+        self.counted = false;
     }
 
     /// Reads a line. `settled` is false for one that may still be drawn over.
@@ -168,6 +205,43 @@ impl Signs {
         }
         if !settled {
             return;
+        }
+        // curl breaks this message in the middle and repeats the first word.
+        let begun = std::mem::take(&mut self.unfinished);
+        let rest = line.trim_start().trim_start_matches("Warning:");
+        let joined = format!("{begun}{rest}");
+        if UNFINISHED.is_match(line) {
+            self.unfinished = line.trim_end().to_string();
+        }
+        let text = if begun.is_empty() { line } else { &joined };
+        let now = crate::job::now();
+        let told = RETRY.captures(text).and_then(|c| {
+            let n: u64 = c[1].parse().ok()?;
+            let wait = match &c[2].to_lowercase()[..] {
+                "ms" | "millisecond" | "milliseconds" => n / 1000,
+                u if u.starts_with('m') => n * 60,
+                _ => n,
+            };
+            (wait > 0 && wait <= 86_400).then_some(Retry { at: now, wait })
+        });
+        // The rest of the same message comes at once. Anything later means the wait is over.
+        if told.is_some() || self.retry.as_ref().is_some_and(|r| now > r.at + 1) {
+            self.retry = told;
+        }
+        let waits = self.retry.is_some();
+        if let Some(n) = WARNINGS.captures(line).and_then(|c| c[1].parse().ok()) {
+            self.warnings = if self.counted {
+                self.warnings.max(n)
+            } else {
+                n
+            };
+            self.counted = true;
+        } else if !self.counted && !waits && WARNING.is_match(line) {
+            self.warnings += 1;
+        }
+        if TAKEN.is_match(line) {
+            let port = PORT.captures(line).and_then(|c| c[1].parse().ok());
+            self.taken = Some(port.unwrap_or(0));
         }
         if let Some(r) = report(line) {
             self.report = Some(match self.report.take() {
@@ -338,6 +412,68 @@ mod tests {
         assert_eq!(of(&["Tests:       3 failed, 3 total"]), Some((3, 3)));
         assert_eq!(of(&["      Tests  4 failed (4)"]), Some((4, 4)));
         assert_eq!(of(&["2 failed attempts to reach the server"]), None);
+    }
+
+    #[test]
+    fn a_wait_before_the_next_try_is_read() {
+        let of = |l: &[&str]| after(l).retry.map(|r| r.wait);
+        assert_eq!(of(&["Connection lost. Retrying in 8 seconds..."]), Some(8));
+        assert_eq!(of(&["reconnecting (attempt 2) in 30s"]), Some(30));
+        assert_eq!(of(&["retry 1/5 after 2 minutes"]), Some(120));
+        let mut s = after(&["Retrying in 8s"]);
+        s.retry.as_mut().unwrap().at -= 5;
+        s.read("Connected", true);
+        assert_eq!(s.retry, None);
+        let s = after(&[
+            "Warning: Will retry in 40 seconds. 5 retries",
+            "Warning: left.",
+        ]);
+        assert_eq!((s.retry.map(|r| r.wait), s.warnings), (Some(40), 0));
+        // As curl prints it in a window and in a file.
+        for lines in [
+            [
+                "Warning: Problem: connection refused. Will retry in 40 ",
+                "Warning: seconds. 5 retries left.",
+            ],
+            [
+                "Warning: Problem: connection refused. Will retry in",
+                "Warning: 40 seconds. 5 retries left.",
+            ],
+        ] {
+            assert_eq!(of(&lines), Some(40));
+        }
+        assert_eq!(of(&["retry logic added in 3 files"]), None);
+    }
+
+    #[test]
+    fn warnings_are_counted_once() {
+        let of = |l: &[&str]| after(l).warnings;
+        assert_eq!(
+            of(&["warning: unused variable", "npm warn deprecated a@1"]),
+            2
+        );
+        assert_eq!(
+            of(&[
+                "warning: unused variable",
+                "warning: `a` (lib) generated 3 warnings"
+            ]),
+            3
+        );
+        assert_eq!(of(&["warning: maybe", "0 errors, 0 warnings"]), 0);
+        assert_eq!(of(&["all fine"]), 0);
+    }
+
+    #[test]
+    fn a_taken_port_is_named() {
+        let of = |l: &str| after(&[l]).taken;
+        assert_eq!(
+            of("Error: listen EADDRINUSE: address already in use :::3000"),
+            Some(3000)
+        );
+        assert_eq!(of("Error: Port 5173 is already in use"), Some(5173));
+        assert_eq!(of("bind 0.0.0.0:8080: address already in use"), Some(8080));
+        assert_eq!(of("OSError: [Errno 48] Address already in use"), Some(0));
+        assert_eq!(of("listening on port 3000"), None);
     }
 
     #[test]
