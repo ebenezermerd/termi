@@ -29,6 +29,8 @@ pub enum State {
     Quiet,
     Failed,
     Done,
+    /// It is over, and nothing says how it went.
+    Ended,
     Restarts,
     Unhealthy,
     Paused,
@@ -52,6 +54,7 @@ impl State {
             State::Quiet => "Quiet",
             State::Failed => "Failed",
             State::Done => "Finished",
+            State::Ended => "Ended",
             State::Restarts => "Restarting",
             State::Unhealthy => "Unhealthy",
             State::Paused => "Paused",
@@ -107,6 +110,7 @@ pub fn state(i: &Item, now: u64) -> State {
             Some(FORCED) => State::Killed,
             _ if j.failed() && j.signs.taken.is_some() => State::Blocked,
             _ if j.failed() => State::Failed,
+            None => State::Ended,
             _ if j.signs.warnings > 0 => State::Warned,
             _ => State::Done,
         };
@@ -452,7 +456,8 @@ pub fn mood(i: &Item, now: u64) -> Option<Mood> {
             let (left, wait) = retry(j, now)?;
             Mood::Retries(left as f64 / wait as f64)
         }
-        State::Done => {
+        // Its own time is not known when it ran together with others.
+        State::Done if !j.within => {
             let ended = j.ended.unwrap_or(now);
             let age = now.saturating_sub(ended) as f64 * 9.0;
             Mood::Done(clock(ended.saturating_sub(j.started)), age)
@@ -740,14 +745,20 @@ pub fn say(i: &Item, now: u64) -> String {
             took(j.ended.unwrap_or(now)),
             j.exit.unwrap_or(1)
         ),
+        State::Ended => format!(
+            "{what} It ran together with other commands, which took {} in all. Nothing says how it went by itself.{}",
+            took(j.ended.unwrap_or(now)),
+            saved(places(i))
+        ),
         State::Done | State::Warned => {
+            let most = if j.within { "at most " } else { "" };
             let warned = match j.signs.warnings {
                 0 => String::new(),
                 1 => " It gave one warning, which is under Log.".into(),
                 n => format!(" It gave {n} warnings. The latest are under Log."),
             };
             format!(
-                "{what} It finished in {}.{}{warned}",
+                "{what} It finished in {most}{}.{}{warned}",
                 took(j.ended.unwrap_or(now)),
                 saved(places(i))
             )
