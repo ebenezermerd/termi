@@ -58,6 +58,7 @@ enum Do {
     Family,
     Part(String),
     AskStopAll,
+    StartAgain,
     Open(String),
     Show(Form),
     AskStop,
@@ -121,6 +122,8 @@ pub struct App {
     elder: Option<String>,
     links: many::Links,
     welcome: bool,
+    /// Containers that were stopped from here and can be started again.
+    undo: Vec<Container>,
 }
 
 impl App {
@@ -158,6 +161,7 @@ impl App {
             elder: None,
             links: many::Links::default(),
             welcome: false,
+            undo: Vec::new(),
         }
     }
 
@@ -309,8 +313,8 @@ impl App {
                 let all: Vec<String> = self
                     .parts()
                     .iter()
-                    // The tool that started the others is the user's own window.
-                    .filter(|i| i.running() && i.kind != Kind::Assistant)
+                    // Editors may hold unsaved work, and an AI tool is the user's own window.
+                    .filter(|i| i.running() && !matches!(i.kind, Kind::Assistant | Kind::Editor))
                     .map(|i| i.key.clone())
                     .collect();
                 if let Some(key) = self.selected.clone().filter(|_| !all.is_empty()) {
@@ -322,6 +326,7 @@ impl App {
                 self.selected = Some(key);
                 self.focus = true;
                 self.family = false;
+                self.confirm = None;
                 self.typing = false;
             }
             Do::Show(form) => {
@@ -350,15 +355,43 @@ impl App {
             }
             Do::Stop => {
                 let Some(c) = self.confirm.take() else { return };
+                self.undo.clear();
                 if c.all.is_empty() {
-                    let text = self.stop(&c.key, c.force);
+                    let text = match self.stop(&c.key, c.force) {
+                        Ok(s) | Err(s) => s,
+                    };
                     return self.say(text);
                 }
+                let mut wrong = Vec::new();
                 for key in &c.all {
-                    // Only those that did not listen are forced.
-                    self.stop(key, self.ignored(key));
+                    // Force was announced, and even then only for those that did not listen.
+                    let force = c.force && self.ignored(key);
+                    wrong.extend(self.stop(key, force).err());
                 }
-                self.say(format!("Asked all {} to stop.", c.all.len()));
+                let text = match wrong.len() {
+                    0 if self.undo.is_empty() => format!("Asked all {} to stop.", c.all.len()),
+                    0 => format!(
+                        "Asked all {} to stop. On the main screen, u starts the containers again.",
+                        c.all.len()
+                    ),
+                    n => format!("Asked {} to stop. {}", c.all.len() - n, wrong.join(" ")),
+                };
+                self.say(text);
+            }
+            Do::StartAgain => {
+                let gone = |c: &Container| {
+                    let key = format!("container-{}", c.id);
+                    !self.item(&key).is_some_and(Item::running)
+                };
+                if self.undo.is_empty() {
+                    return;
+                }
+                if !self.undo.iter().all(gone) {
+                    return self.say("Still stopping. Try again in a moment.");
+                }
+                let all = std::mem::take(&mut self.undo);
+                self.say("Starting them again, each after what it needs.");
+                self.docker.start_again(all);
             }
             Do::Keep => self.confirm = None,
             Do::Folder => {
@@ -398,6 +431,7 @@ impl App {
             }
             Do::Page(by) => self.page(by),
             Do::Search => {
+                self.confirm = None;
                 self.focus = false;
                 self.family = false;
                 self.map.on = false;
@@ -417,21 +451,22 @@ impl App {
     }
 
     /// Asks one item to stop and says how that went.
-    fn stop(&mut self, key: &str, force: bool) -> String {
+    fn stop(&mut self, key: &str, force: bool) -> Result<String, String> {
         let Some(i) = self.item(key) else {
-            return "It has already ended.".into();
+            return Ok("It has already ended.".into());
         };
         let name = i.name.clone();
-        if let Some(id) = i.container.as_ref().map(|b| b.id.clone()) {
-            self.docker.stop(id, name.clone(), force);
+        if let Some(c) = i.container.clone() {
+            self.docker.stop(c.id.clone(), name.clone(), force);
+            self.undo.push(c);
             self.stopping.insert(key.into(), Instant::now());
-            return format!("Asked Docker to stop {name}.");
+            return Ok(format!("Asked Docker to stop {name}."));
         }
         if procs::stop(&i.members, force) == 0 {
-            return format!("{name} could not be stopped.");
+            return Err(format!("{name} could not be stopped."));
         }
         self.stopping.insert(key.into(), Instant::now());
-        format!("Asked {name} to stop.")
+        Ok(format!("Asked {name} to stop."))
     }
 
     /// Shows a file in its folder, with the file itself selected where the system can.
@@ -535,6 +570,7 @@ impl App {
         }
         match (k.code, self.focus) {
             (KeyCode::Char('m'), _) => self.act(Do::Map),
+            (KeyCode::Char('u'), false) => self.act(Do::StartAgain),
             (KeyCode::Char('f'), true) => self.act(Do::Family),
             // From a card that was opened on the map, back to the map.
             (KeyCode::Esc, true) if self.map.on => self.focus = false,
@@ -784,6 +820,7 @@ impl App {
                 ("Enter", "open", None),
                 ("/", "find", Some(Do::Search)),
                 ("m", "map", Some(Do::Map)),
+                ("u", "start again", Some(Do::StartAgain)),
                 ("n", "next page", Some(Do::Page(1))),
                 ("q", "quit", None),
             ]
@@ -793,6 +830,7 @@ impl App {
             let w = (key.chars().count() + what.len() + 3) as u16;
             let alone = *what == "family" && !related;
             let useless = alone
+                || (*what == "start again" && self.undo.is_empty())
                 || (*what == "answer" && choices == 0)
                 || (*what == "type an answer" && !typing)
                 || (*what == "stop" && !alive)
@@ -1165,7 +1203,7 @@ impl App {
                 text += &format!(" localhost:{} will stop answering.", p.number);
             }
             if i.container.is_some() {
-                text += " It stays in Docker, so you can start it again there.";
+                text += " It stays in Docker, and u on the main screen starts it again.";
             }
             at.text(f, Line::from(text).bold());
             at.y += 1;
@@ -1622,9 +1660,61 @@ mod tests {
         press(&mut a, KeyCode::Right);
         assert_eq!(a.selected.as_deref(), Some("1"));
         press(&mut a, KeyCode::Char('s'));
-        assert!(text(&mut a, 132, 42).contains("Stop all 11 of them?"));
+        assert!(text(&mut a, 132, 42).contains("Stop all 11 of these?"));
         press(&mut a, KeyCode::Char('n'));
         assert!(a.confirm.is_none() && a.stopping.is_empty());
+    }
+
+    #[test]
+    fn a_question_that_is_out_of_sight_is_gone() {
+        for leave in [
+            Do::Map,
+            Do::Search,
+            Do::Home,
+            Do::Family,
+            Do::Open("2".into()),
+            Do::Part("2".into()),
+        ] {
+            let mut a = app(4);
+            press(&mut a, KeyCode::Enter);
+            press(&mut a, KeyCode::Char('f'));
+            press(&mut a, KeyCode::Char('s'));
+            assert!(a.confirm.is_some());
+            a.act(leave.clone());
+            press(&mut a, KeyCode::Enter);
+            assert!(a.confirm.is_none() && a.stopping.is_empty(), "{leave:?}");
+        }
+    }
+
+    #[test]
+    fn yes_stops_the_family_and_nobody_else() {
+        let mut children: Vec<_> = (0..4)
+            .map(|_| Command::new("sleep").arg("30").spawn().unwrap())
+            .collect();
+        let mut system = sysinfo::System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let mut a = app(4);
+        for (c, i) in children.iter().zip(&mut a.items) {
+            let p = system.process(sysinfo::Pid::from_u32(c.id())).unwrap();
+            i.members = vec![(c.id(), p.start_time())];
+        }
+        // One belongs elsewhere, and one is an editor.
+        a.items[2].root = Some("/elsewhere/shop".into());
+        a.items[3].kind = Kind::Editor;
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('f'));
+        press(&mut a, KeyCode::Char('s'));
+        let asked = text(&mut a, 132, 42);
+        assert!(asked.contains("thing 0, thing 1") && asked.contains("Editors stay open"));
+        press(&mut a, KeyCode::Char('y'));
+        for c in &mut children[..2] {
+            assert!(!c.wait().unwrap().success());
+        }
+        for c in &mut children[2..] {
+            assert!(c.try_wait().unwrap().is_none());
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
     }
 
     #[test]

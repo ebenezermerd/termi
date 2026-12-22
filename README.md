@@ -73,7 +73,9 @@ Connections such as `ssh` are drawn as a **Tunnel**.
 
 Press `m` for the **map**. Each group of stars is a project and each star is one program. Four filters mark what is worth a look, busy, forgotten or open to other devices.
 
-Open a card and press `f` for its **family**: the programs of the same project, or all that an AI tool started. Lines show who is connected to whom right now, and which ones would notice if one stopped. `s` stops the whole family, after you confirm.
+Open a card and press `f` for its **family**: the programs of the same project, or all that an AI tool started. Lines show who is connected to whom right now, and which ones would notice if one stopped. `s` stops the whole family, after it has named each one and you confirm. Editors stay open. Containers you stopped can be started again with `u`, each after what it needs.
+
+Connections inside Docker cannot be seen, so there termi shows what the project file says is needed.
 
 A terminal without dots or colour gets a plain list.
 

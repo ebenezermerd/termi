@@ -14,13 +14,20 @@ pub struct Map {
     filter: usize,
     group: Option<String>,
     row: usize,
+    /// The last layout, and what it was made for.
+    layout: Option<(Sizes, Vec<scene::Cluster>)>,
 }
+
+type Sizes = (Vec<(usize, usize)>, u16, u16);
 
 /// The connections as last read, and when that began.
 #[derive(Clone, Default)]
 pub struct Links(Arc<Mutex<Reading>>);
 
-type Reading = (Option<Instant>, Option<Vec<links::Link>>);
+type Reading = (Option<Instant>, Found);
+
+/// The outer one is empty before the first reading, the inner one when it did not work.
+type Found = Option<Option<Vec<links::Link>>>;
 
 impl Links {
     /// Reads them again in the background when they are old.
@@ -33,11 +40,11 @@ impl Links {
         let shared = self.clone();
         thread::spawn(move || {
             let found = links::read();
-            shared.0.lock().unwrap_or_else(PoisonError::into_inner).1 = found;
+            shared.0.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(found);
         });
     }
 
-    fn get(&self) -> Option<Vec<links::Link>> {
+    fn get(&self) -> Found {
         let l = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         l.1.clone()
     }
@@ -65,6 +72,7 @@ fn plural(n: usize, word: &str) -> String {
 impl App {
     pub(super) fn show_map(&mut self) {
         self.map.on = true;
+        self.confirm = None;
         self.focus = false;
         self.family = false;
         self.search.clear();
@@ -163,14 +171,19 @@ impl App {
                 None => groups.push((name, vec![i])),
             }
         }
-        groups.sort_by_key(|g| std::cmp::Reverse(g.1.len()));
+        groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         let label = |g: &(String, Vec<&Item>)| format!("{} {}", cut(&g.0, 18), g.1.len());
         let sizes: Vec<(usize, usize)> = groups
             .iter()
             .take(MOST_GROUPS)
             .map(|g| (g.1.len(), label(g).chars().count()))
             .collect();
-        let all = scene::arrange(&sizes, sky.width as usize, sky.height as usize);
+        // Finding room takes time, and the groups should not move around on their own.
+        let made_for = (sizes, sky.width, sky.height);
+        let all = match &self.map.layout {
+            Some((m, all)) if *m == made_for => all.clone(),
+            _ => scene::arrange(&made_for.0, sky.width as usize, sky.height as usize),
+        };
         let hidden = groups.len() - all.len();
         let rows = self.standing_out();
         let marked: Vec<(usize, usize)> = groups
@@ -189,6 +202,7 @@ impl App {
         scene::stars(&mut g, &all, &marked, chosen, self.frame);
         self.dots(f, sky, &g);
         let names: Vec<(String, String)> = groups.iter().map(|g| (g.0.clone(), label(g))).collect();
+        self.map.layout = Some((made_for, all.clone()));
         for (q, (c, (name, text))) in all.iter().zip(names).enumerate() {
             let row = c.label_row() as u16;
             let w = text.chars().count() as u16;
@@ -226,7 +240,7 @@ impl App {
             (_, 1) => ("The busiest".into(), "By processor use right now.".into()),
             (_, 2) if found == 0 => (
                 "Nothing forgotten".into(),
-                "Nothing has sat idle for three days.".into(),
+                "No program has sat idle for three days. Containers are not checked.".into(),
             ),
             (_, 2) => {
                 let held: u64 = self
@@ -237,7 +251,7 @@ impl App {
                     .sum();
                 (
                     format!("{found} you may have forgotten"),
-                    format!("They hold {} of memory.", view::size(held as f64)),
+                    format!("Together they hold {} of memory.", view::size(held as f64)),
                 )
             }
             (_, _) if found == 0 => (
@@ -321,6 +335,7 @@ impl App {
             return self.say("Nothing else belongs to it.");
         }
         self.elder = self.selected.clone();
+        self.confirm = None;
         self.family = true;
         self.links.refresh();
     }
@@ -358,17 +373,19 @@ impl App {
         else {
             return;
         };
-        let mut links = links::between(&shown, known.as_deref().unwrap_or(&[]));
-        let leaders: Vec<usize> = (0..shown.len())
-            .filter(|n| shown[*n].kind == Kind::Assistant)
+        let links = links::between(
+            &shown,
+            known.as_ref().and_then(|k| k.as_deref()).unwrap_or(&[]),
+        );
+        let started: Vec<(usize, usize)> = (0..shown.len())
+            .flat_map(|a| (0..shown.len()).map(move |b| (a, b)))
+            .filter(|(a, b)| a != b && links::started(&shown[*b], &shown[*a]))
             .collect();
-        // With two tools of the same name, it is not known which one started it.
-        if let [boss] = leaders[..] {
-            let more = (0..shown.len()).filter(|n| *n != boss).map(|n| (n, boss));
-            links.extend(more);
-        }
         let used_by: Vec<usize> = links.iter().filter(|l| l.1 == me).map(|l| l.0).collect();
         let uses: Vec<usize> = links.iter().filter(|l| l.0 == me).map(|l| l.1).collect();
+        let boss = started.iter().find(|l| l.0 == me).map(|l| l.1);
+        let helpers = started.iter().filter(|l| l.1 == me).count();
+        let lines: Vec<(usize, usize)> = links.iter().chain(&started).copied().collect();
         let low: Vec<bool> = (0..shown.len())
             .map(|n| links.iter().any(|l| l.1 == n))
             .collect();
@@ -389,7 +406,7 @@ impl App {
         f.render_widget(Block::new().style(t.on(t.card)), room);
         let seats = scene::seats(&low, room.width as usize, room.height as usize);
         let mut g = Grid::new(room.width as usize, room.height as usize);
-        scene::cubes(&mut g, &seats, &looks, &links, self.frame);
+        scene::cubes(&mut g, &seats, &looks, &lines, self.frame);
         self.dots(f, room, &g);
         let deep = if g.w < 120 { 36.0 } else { 62.0 };
         for (n, (i, (x, y))) in shown.iter().zip(&seats).enumerate() {
@@ -427,13 +444,24 @@ impl App {
         at.text(f, Line::from(view::say(i, job::now())));
         at.y += 1;
         if let Some(c) = self.confirm.as_ref().filter(|c| !c.all.is_empty()) {
-            let force = if c.force {
-                " Those that did not listen before are forced."
-            } else {
-                ""
-            };
-            let text = format!("Stop all {} of them?{force}", c.all.len());
+            let names: Vec<String> = c
+                .all
+                .iter()
+                .filter_map(|k| self.item(k))
+                .map(|i| i.name.clone())
+                .collect();
+            let text = format!("Stop all {} of these?", names.len());
             at.text(f, Line::from(text).bold());
+            at.text(f, Line::from(names.join(", ")));
+            if c.force {
+                let text = "Those that did not listen before are forced, and cannot save first.";
+                at.text(f, Line::from(text).bold());
+            }
+            let kept = parts.iter().filter(|i| i.kind == Kind::Editor).count();
+            if kept > 0 {
+                let text = "Editors stay open, because they may hold unsaved work.";
+                at.text(f, Line::from(text).fg(t.muted));
+            }
             at.y += 1;
             if let Some(row) = at.row() {
                 put(f, row, 0, Span::from(" Stop all ").bg(t.accent).fg(t.ink));
@@ -443,30 +471,35 @@ impl App {
             }
             return;
         }
+        if let Some(boss) = boss {
+            at.text(f, Line::from("Started by").fg(t.muted));
+            at.text(f, Line::from(shown[boss].name.clone()));
+            at.y += 1;
+        }
         if !uses.is_empty() {
-            let started = i.kind != Kind::Assistant && uses.iter().all(|n| leaders.contains(n));
-            let head = if started { "Started by" } else { "It uses" };
-            at.text(f, Line::from(head).fg(t.muted));
+            at.text(f, Line::from("It uses").fg(t.muted));
             for n in &uses {
                 at.text(f, Line::from(shown[*n].name.clone()));
             }
             at.y += 1;
         }
-        if i.kind == Kind::Assistant {
-            let text = format!("It started {}.", plural(used_by.len(), "of these program"));
-            let text = text
-                .replace("of these programs", "of these")
-                .replace("of these program", "of these");
+        if helpers > 0 {
+            let text = format!("It started {helpers} of these.");
             at.text(f, Line::from(text).fg(t.muted));
         } else if !used_by.is_empty() {
             at.text(f, Line::from("If it stops, these lose it").fg(t.muted));
             for n in &used_by {
                 at.text(f, Line::from(shown[*n].name.clone()).fg(t.accent));
             }
-        } else if known.is_none() {
-            at.text(f, Line::from("Looking for connections.").fg(t.muted));
         } else {
-            let text = "Nothing here is connected to it right now.";
+            let text = match &known {
+                _ if i.container.is_some() => {
+                    "Nothing here says that it needs it. termi cannot see connections inside Docker."
+                }
+                None => "Looking for connections.",
+                Some(None) => "Connections cannot be read, because lsof is not installed.",
+                Some(Some(_)) => "Nothing here is connected to it right now.",
+            };
             at.text(f, Line::from(text).fg(t.muted));
         }
         if hidden > 0 {
