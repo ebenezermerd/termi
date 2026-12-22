@@ -59,7 +59,7 @@ fn said(line: &str) -> Option<&str> {
 }
 
 /// Paths that the arguments name as the place for the result.
-fn told(command: &[String], kind: Kind) -> Vec<PathBuf> {
+pub fn told(command: &[String], kind: Kind) -> Vec<PathBuf> {
     let Some((program, args)) = command.split_first() else {
         return Vec::new();
     };

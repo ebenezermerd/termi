@@ -1083,7 +1083,10 @@ impl App {
             &format!("{}, by {}", i.kind.words(), i.by),
             (inner.width as usize).saturating_sub(side.len() + 1),
         );
-        let over = matches!(view::state(i, now), State::Done | State::Warned);
+        let over = matches!(
+            view::state(i, now),
+            State::Done | State::Warned | State::Ended
+        );
         let what = match view::places(i).first().filter(|_| over) {
             Some(p) => {
                 let w = (inner.width as usize).saturating_sub(side.len() + 10);

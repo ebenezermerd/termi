@@ -226,5 +226,10 @@ struct Control: View {
             about: "Dots burst, then settle into the time it took.",
             value: settings.on("celebrate")
         ) { settings.set("celebrate", to: $0) }
+        Switch(
+            name: "Remember what Claude Code installs",
+            about: "Shows where its downloads and installs went after they end. Adds two entries to the settings of Claude Code. Its commands stay as they are.",
+            value: settings.follows
+        ) { settings.follow($0) }
     }
 }

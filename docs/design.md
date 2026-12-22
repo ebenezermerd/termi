@@ -74,11 +74,15 @@ Many commands never say where they saved something. termi combines three hints: 
 
 termi asks first and names what will stop. The user can turn that question off for a single program that stops politely. Forcing one, or stopping a whole family, always asks. It sends a polite stop signal, only to processes owned by the user, and only after checking that the process number still belongs to the same process.
 
+## What AI tools run
+
+termi listens to the hooks of Claude Code that run after a command, and asks for them to run in the background. It does not wrap the commands of an AI tool in `termi run`: that would change what the user is asked to allow. The line is taken apart to find the download or install in it, and a line that needs a real shell to be understood is left alone. A result is only shown when the result of the whole line proves it.
+
 ## Order of work
 
 1. The terminal screen with real processes, `termi run`, and the core drawings (done).
 2. Answering a question from inside termi (done), showing where finished files landed (done), and a first run screen (done).
 3. The remaining drawings and states, families of processes, and the star map for hundreds of processes (done).
 4. A board of your own, and the Mac app for settings (done).
-5. Following what AI tools run without typing `termi run`, as a choice that is off at first.
+5. Remembering what Claude Code downloads and installs, as a choice that is off at first (done). Other AI tools.
 6. Watching in the background, so that there is history from before termi was opened, also as a choice.

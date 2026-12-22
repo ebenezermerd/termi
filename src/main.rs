@@ -2,7 +2,7 @@ use std::{
     io::{self, IsTerminal, Write},
     process::ExitCode,
 };
-use termi::{app, config::Config, job, procs::gather, run, settings, view};
+use termi::{app, config::Config, heard, job, procs::gather, run, settings, view};
 
 const HELP: &str = "\
 termi shows everything running in your terminal as drawings.
@@ -11,6 +11,7 @@ termi shows everything running in your terminal as drawings.
   termi run <command>    run a command and show its progress in termi
   termi list             print what is running as plain text
   termi set <name> <value>  change a setting, such as: termi set accent ember
+  termi follow claude on|off  remember what Claude Code downloads and installs
   termi --version        print the version
 
 Settings are in ~/.config/termi/config.toml";
@@ -32,6 +33,14 @@ fn main() -> ExitCode {
         }
         ["run", "--", _, ..] => start(args[2..].to_vec()),
         ["run", first, ..] if first != "--" => start(args[1..].to_vec()),
+        ["heard"] => {
+            heard::listen();
+            ExitCode::SUCCESS
+        }
+        ["follow", "claude", how @ ("on" | "off")] => match heard::follow(how == "on") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        },
         ["settings"] => settings(false),
         ["settings", "programs"] => settings(true),
         ["set", ref path @ .., value] if !path.is_empty() => set(path, value),

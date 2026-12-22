@@ -91,6 +91,18 @@ termi reads your `crontab`, the launchd agents in `~/Library/LaunchAgents` on a 
 
 Put `termi run` in front of the command in the schedule, and termi also shows how the last 14 runs went and which ones did not start. Misses are counted from the day termi first saw the schedule.
 
+### What Claude Code downloads and installs
+
+termi shows what an AI tool runs while it runs. To also see where a download or an install went after it ended, turn this on:
+
+```bash
+termi follow claude on
+```
+
+It adds two entries under `hooks` in the settings of Claude Code, which then tells termi how each command ended. termi only listens: it cannot change, slow down or allow a command. It keeps notes of downloads and installs only, and of nothing else: a `curl` that only looks at an answer is not one of them. `termi follow claude off` removes the two entries again.
+
+A command that Claude Code puts in the background is shown while it runs, but not after. When an install was one of several commands in a line, such as `npm install | tail`, termi says that it ended and not how it went.
+
 ### Programs that termi does not know
 
 termi says so and does not guess. Pick a drawing in its card, and termi uses that one for this program from now on. The choice is kept under `[taught]` in the settings file.
@@ -102,6 +114,7 @@ termi says so and does not guess. Pick a drawing in its card, and termi uses tha
 * **Blocked:** it could not start because its port was taken. termi names the program that has it.
 * **Has warnings:** it worked, and it printed warnings.
 * **Forced to stop:** something killed it. The computer does this when memory runs out.
+* **Ended:** it ran together with other commands, and nothing says how it went by itself.
 * **Scheduled:** it is not running now and starts by itself later.
 * **Forgotten?:** it has run for three days or more and has hardly used the processor.
 

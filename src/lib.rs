@@ -5,6 +5,7 @@ pub mod config;
 pub mod containers;
 pub mod forms;
 pub mod grid;
+pub mod heard;
 pub mod job;
 pub mod known;
 pub mod landed;

@@ -1,6 +1,6 @@
 //! What the Mac app and scripts use to read and change the settings file.
 
-use crate::{config::Config, forms::Form, known::Kind, procs::Item, view};
+use crate::{config::Config, forms::Form, heard, known::Kind, procs::Item, view};
 use serde_json::{json, Value};
 
 /// Changes one setting. An empty `value` removes an entry from a list such as `views`.
@@ -53,7 +53,7 @@ pub fn describe(config: &Config) -> Value {
             "forms": planned,
         })])
         .collect();
-    json!({"file": Config::path(), "values": config, "kinds": kinds})
+    json!({"file": Config::path(), "values": config, "kinds": kinds, "follows": heard::on()})
 }
 
 /// The programs that can have a place on the board, and the drawings that fit each.

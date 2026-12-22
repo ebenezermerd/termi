@@ -38,6 +38,7 @@ final class Settings: ObservableObject {
     @Published private(set) var kinds: [Kind] = []
     @Published private(set) var programs: [Program: [Form]] = [:]
     @Published private(set) var file = ""
+    @Published private(set) var follows = false
     @Published var problem: String?
     @Published private(set) var broken = false
 
@@ -83,9 +84,20 @@ final class Settings: ObservableObject {
             let data = try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)
             words = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         }
+        change(["set"] + path + [words])
+    }
+
+    /// This one is in the settings of Claude Code, and not in the file of termi.
+    func follow(_ on: Bool) {
+        problem = nil
+        follows = on
+        change(["follow", "claude", on ? "on" : "off"])
+    }
+
+    private func change(_ words: [String]) {
         waiting += 1
         line.async {
-            let result = Settings.run(["set"] + path + [words])
+            let result = Settings.run(words)
             DispatchQueue.main.async {
                 self.waiting -= 1
                 if case .failure(let e) = result { self.problem = e.text }
@@ -138,6 +150,7 @@ final class Settings: ObservableObject {
         broken = false
         values = all["values"] as? [String: Any] ?? [:]
         file = all["file"] as? String ?? ""
+        follows = all["follows"] as? Bool ?? false
         kinds = (all["kinds"] as? [[String: Any]] ?? []).map {
             Kind(key: $0["key"] as? String ?? "", name: $0["name"] as? String ?? "",
                  forms: Settings.forms($0))

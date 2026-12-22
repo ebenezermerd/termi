@@ -50,6 +50,8 @@ pub struct Job {
     /// Where its files are.
     pub landed: Vec<Place>,
     pub signs: Signs,
+    /// It was one of several commands in a line, so only the time of all of them is known.
+    pub within: bool,
 }
 
 pub fn now() -> u64 {
