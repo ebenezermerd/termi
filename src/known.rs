@@ -258,6 +258,13 @@ pub fn lookup(command: &[String]) -> Option<(&'static str, Kind)> {
 }
 
 /// A name for a program that is not in the list.
+/// The name and kind of a command, known or guessed.
+pub fn describe(command: &[String], folder: Option<&Path>) -> (String, Kind) {
+    lookup(command)
+        .map(|k| (k.0.to_string(), k.1))
+        .unwrap_or_else(|| guess(command, folder))
+}
+
 pub fn guess(command: &[String], folder: Option<&Path>) -> (String, Kind) {
     let name = program(command);
     // `node /opt/bin/pnpm dev` is really `pnpm dev`.

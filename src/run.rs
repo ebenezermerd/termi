@@ -2,6 +2,8 @@
 
 use crate::{
     job::{self, Job, TAIL},
+    known,
+    landed::{self, Trail},
     procs,
     progress::{self, Lines, Output},
     question::{self, Answer, Question, Reply},
@@ -98,6 +100,9 @@ struct Recorder {
     /// It was answered and has not said anything since.
     answered: bool,
     sending: Option<Sending>,
+    trail: Option<Trail>,
+    /// When the places on the trail were last checked.
+    checked: Instant,
     dirty: bool,
     saved: Instant,
     heard: Instant,
@@ -116,6 +121,9 @@ impl Recorder {
                 continue;
             }
             self.progress(&text);
+            if let Some(t) = &mut self.trail {
+                t.read(&text);
+            }
             if !redraw {
                 self.job.lines += 1;
                 self.job.tail.push(text);
@@ -215,6 +223,12 @@ impl Recorder {
     /// Runs a few times a second.
     fn tick(&mut self) {
         self.carry_on();
+        if let Some(t) = &mut self.trail {
+            t.watch(&landed::family(self.job.pid));
+        }
+        if self.checked.elapsed() > Duration::from_secs(1) {
+            self.find_files();
+        }
         let silent = self.heard.elapsed() > Duration::from_millis(700);
         if silent && !self.answered && self.asked.is_none() && self.sending.is_none() {
             if let Some(q) = self.look() {
@@ -342,6 +356,15 @@ impl Recorder {
         }
     }
 
+    fn find_files(&mut self) {
+        self.checked = Instant::now();
+        let places = self.trail.as_mut().map_or_else(Vec::new, Trail::places);
+        if places != self.job.landed {
+            self.job.landed = places;
+            self.dirty = true;
+        }
+    }
+
     fn save(&mut self) {
         // A full disk must never stop the user's command.
         let _ = self.job.save();
@@ -354,9 +377,13 @@ impl Recorder {
             let rest = self.lines[i].partial();
             if !rest.is_empty() {
                 self.progress(&rest);
+                if let Some(t) = &mut self.trail {
+                    t.read(&rest);
+                }
                 self.job.tail.push(rest);
             }
         }
+        self.find_files();
         self.ask(None);
         self.job.listens = false;
         self.job.ended = Some(job::now());
@@ -405,10 +432,17 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
         asked: None,
         answered: false,
         sending: None,
+        trail: None,
+        checked: Instant::now(),
         dirty: true,
         saved: Instant::now(),
         heard: Instant::now(),
     };
+    let kind = known::describe(&rec.job.command, Some(&rec.job.folder)).1;
+    if landed::matters(kind) {
+        let j = &rec.job;
+        rec.trail = Some(Trail::new(&j.command, kind, &j.folder, j.started));
+    }
     let (tx, rx) = channel();
     // How many copies are waiting for a slow reader.
     let writing = Arc::new(AtomicUsize::new(0));

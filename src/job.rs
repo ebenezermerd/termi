@@ -1,6 +1,6 @@
 //! The record that `termi run` keeps for each job, and that the screen reads.
 
-use crate::{config::state_dir, forms::Progress, question};
+use crate::{config::state_dir, forms::Progress, landed::Place, question};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -46,6 +46,8 @@ pub struct Job {
     /// Whether `termi run` can hand over an answer.
     pub listens: bool,
     pub last_output: u64,
+    /// Where its files are.
+    pub landed: Vec<Place>,
 }
 
 pub fn now() -> u64 {
