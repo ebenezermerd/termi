@@ -482,6 +482,7 @@ impl Scanner {
             .processes()
             .values()
             .filter(|p| p.user_id().is_some_and(|u| **u == self.uid))
+            .filter(|p| !in_container(p.pid().as_u32()))
             .map(|p| Raw {
                 pid: p.pid().as_u32(),
                 parent: p.parent().map_or(0, Pid::as_u32),
@@ -519,6 +520,16 @@ impl Scanner {
             }
         }
     }
+}
+
+/// On Linux, programs in containers are in the same list. They have cards of their own.
+fn in_container(pid: u32) -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| {
+            ["docker", "containerd", "libpod"]
+                .iter()
+                .any(|n| c.contains(&format!("/{n}")) || c.contains(&format!("{n}-")))
+        })
 }
 
 /// The project a folder belongs to: the nearest one under version control.
