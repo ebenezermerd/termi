@@ -2,7 +2,7 @@
 
 use crate::{
     config::{home, Config},
-    containers::Condition,
+    containers::{Condition, OUT_OF_MEMORY},
     forms::{Facts, Form, Mood, Progress},
     known::Kind,
     procs::Item,
@@ -280,7 +280,7 @@ pub fn say(i: &Item, now: u64) -> String {
     if let Some(c) = &i.container {
         let more = match c.condition {
             Condition::Running if i.ports.is_empty() => {
-                "Only other containers can reach it.".to_string()
+                "It has no port open on this computer.".to_string()
             }
             Condition::Running => reach(i),
             Condition::Unhealthy => {
@@ -290,6 +290,9 @@ pub fn say(i: &Item, now: u64) -> String {
                 "It stops soon after it starts, and Docker keeps trying again. The reason is often under Log.".into()
             }
             Condition::Paused => "It is paused in Docker, so it does nothing for now.".into(),
+            Condition::Failed(OUT_OF_MEMORY) => {
+                "It used up the memory it was allowed, so it was shut down. Its last lines are under Log.".into()
+            }
             Condition::Failed(code) => {
                 format!("It stopped with error {code}. Its last lines are under Log.")
             }

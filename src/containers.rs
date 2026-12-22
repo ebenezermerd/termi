@@ -25,6 +25,8 @@ const FOLDER: &str = "com.docker.compose.project.working_dir";
 const SERVICE: &str = "com.docker.compose.service";
 /// A container that failed longer ago than this is old news.
 const RECENT: u64 = 3600;
+/// Also how a container ends when it is forced to stop, so it needs a second look.
+pub const OUT_OF_MEMORY: i64 = 137;
 const LARGEST_ANSWER: u64 = 16_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,8 +120,8 @@ fn condition(l: &Listed) -> Option<(Condition, u64)> {
         "paused" => Condition::Paused,
         "exited" => {
             let code = l.status.split(['(', ')']).nth(1)?.parse().ok()?;
-            // 137 and 143 are how a normal stop ends, and 255 is Docker itself stopping.
-            if matches!(code, 0 | 137 | 143 | 255) || age > RECENT {
+            // 143 is how a normal stop ends, and 255 is Docker itself stopping.
+            if matches!(code, 0 | 143 | 255) || age > RECENT {
                 return None;
             }
             Condition::Failed(code)
@@ -169,7 +171,17 @@ fn kind(words: &str) -> Kind {
     ];
     // A tool for a database, such as phpmyadmin, only names it in part.
     let last = words.rsplit('/').next().unwrap_or(words);
-    if STORES.iter().any(|s| last.starts_with(s)) {
+    let last = last.split([':', '@']).next().unwrap_or(last);
+    let tool = [
+        "express",
+        "exporter",
+        "insight",
+        "commander",
+        "admin",
+        "backup",
+    ];
+    let is_tool = tool.iter().any(|t| last.contains(t));
+    if !is_tool && STORES.iter().any(|s| last.starts_with(s)) {
         Kind::Database
     } else {
         Kind::Server
@@ -218,6 +230,28 @@ fn describe(l: Listed) -> Option<Container> {
         log: None,
         id: l.id,
     })
+}
+
+/// One container that is not understood must not hide the others.
+fn read_list(data: &[u8]) -> Option<Vec<Container>> {
+    let all: Vec<serde_json::Value> = serde_json::from_slice(data).ok()?;
+    Some(
+        all.into_iter()
+            .filter_map(|v| describe(serde_json::from_value(v).ok()?))
+            .collect(),
+    )
+}
+
+fn ran_out_of_memory(socket: &Path, id: &str) -> bool {
+    ask(
+        socket,
+        "GET",
+        &format!("/containers/{id}/json"),
+        Duration::from_secs(3),
+    )
+    .ok()
+    .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+    .is_some_and(|v| v["State"]["OOMKilled"] == true)
 }
 
 /// Where Docker listens, in the order the `docker` command would look.
@@ -394,16 +428,19 @@ impl Reader {
             .into_iter()
             .chain(sockets())
             .find_map(|s| Some((s.clone(), list(&s)?)))?;
-        let listed: Vec<Listed> = serde_json::from_slice(&data).ok()?;
-        let mut all: Vec<Container> = listed.into_iter().filter_map(describe).collect();
+        let mut all = read_list(&data)?;
+        all.retain(|c| {
+            c.condition != Condition::Failed(OUT_OF_MEMORY) || ran_out_of_memory(&socket, &c.id)
+        });
         self.note_restarts(&mut all);
         let mut after = HashMap::new();
         for c in all.iter_mut() {
             if look_at.contains(&c.id) {
                 let path = format!("/containers/{}/logs?stdout=1&stderr=1&tail=80", c.id);
-                c.log = ask(&socket, "GET", &path, PATIENCE)
-                    .ok()
-                    .map(|d| log_lines(&d));
+                c.log = Some(match ask(&socket, "GET", &path, PATIENCE) {
+                    Ok(d) => log_lines(&d),
+                    Err(e) => vec![format!("Docker could not give its output: {e}")],
+                });
             }
             if !c.alive() || c.condition == Condition::Restarting {
                 continue;
@@ -582,6 +619,20 @@ pub mod tests {
         assert_eq!(kind("redis:7-alpine"), Kind::Database);
         assert_eq!(kind("phpmyadmin:latest"), Kind::Server);
         assert_eq!(kind("mysql/app"), Kind::Server);
+        assert_eq!(kind("mongo-express:1"), Kind::Server);
+        assert_eq!(kind("redis/redisinsight"), Kind::Server);
+        assert_eq!(kind("clickhouse/clickhouse-server:25"), Kind::Database);
+    }
+
+    #[test]
+    fn one_odd_container_does_not_hide_the_rest() {
+        let list = br#"[{"Id":"a","Names":null,"State":5},{"Id":"b","Names":["/ok"],"State":"running","Status":"Up 1 second"}]"#;
+        let names: Vec<_> = read_list(list)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["ok"]);
     }
 
     #[test]
