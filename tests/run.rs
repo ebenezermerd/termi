@@ -1,0 +1,134 @@
+//! Runs the real program the way scripts and AI tools do.
+
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+use termi::{forms::Progress, job::Job};
+
+struct Place(PathBuf);
+
+impl Place {
+    fn new(name: &str) -> Place {
+        let dir = std::env::temp_dir().join(format!("termi-test-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Place(dir)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_termi"));
+        c.arg("run").args(args).env("XDG_STATE_HOME", &self.0);
+        c.stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, script: &str) -> Output {
+        self.command(&["sh", "-c", script]).output().unwrap()
+    }
+
+    fn job(&self) -> Job {
+        let dir = self.0.join("termi/jobs");
+        let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn output_and_exit_code_pass_through_unchanged() {
+    let place = Place::new("pass");
+    let out = place.run("printf 'one\\ntwo'; printf 'bad\\n' >&2; exit 7");
+    assert_eq!(out.stdout, b"one\ntwo");
+    assert_eq!(out.stderr, b"bad\n");
+    assert_eq!(out.status.code(), Some(7));
+    let job = place.job();
+    assert_eq!(job.exit, Some(7));
+    assert!(job.failed());
+    assert_eq!(job.tail.len(), 3);
+}
+
+#[test]
+fn progress_is_recorded() {
+    let place = Place::new("progress");
+    place.run("printf '10/40 files\\r'; printf '40/40 files\\n'");
+    assert_eq!(
+        place.job().progress,
+        Some(Progress::Count {
+            done: 40.0,
+            total: 40.0,
+            unit: "files".into()
+        })
+    );
+}
+
+#[test]
+fn large_output_arrives_whole() {
+    let place = Place::new("large");
+    let out = place.run("head -c 3000000 /dev/zero | tr '\\0' x");
+    assert_eq!(out.stdout.len(), 3_000_000);
+}
+
+#[test]
+fn input_reaches_the_command() {
+    let place = Place::new("input");
+    let mut c = place.command(&["cat"]);
+    let mut child = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hello").unwrap();
+    assert_eq!(child.wait_with_output().unwrap().stdout, b"hello");
+}
+
+#[test]
+fn a_command_that_leaves_a_helper_behind_does_not_hang() {
+    let place = Place::new("helper");
+    let start = std::time::Instant::now();
+    let out = place.run("sleep 20 & echo done");
+    assert_eq!(out.stdout, b"done\n");
+    assert!(start.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn stopping_termi_run_stops_the_command() {
+    let place = Place::new("stop");
+    let mut child = place.command(&["sleep", "20"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert_eq!(place.job().exit, Some(143));
+}
+
+#[test]
+fn a_missing_command_is_explained() {
+    let place = Place::new("missing");
+    let out = place.command(&["no-such-program-here"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot start no-such-program-here"));
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_read_a_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new("private");
+    place.run("echo secret");
+    let dir = place.0.join("termi/jobs");
+    let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(
+        fs::metadata(file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
