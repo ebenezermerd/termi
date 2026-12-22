@@ -32,10 +32,15 @@ use std::{
     ffi::OsStr,
     io,
     process::{Command, Stdio},
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc, Mutex, PoisonError,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
+
+mod many;
 
 const FRAME: Duration = Duration::from_millis(110);
 const HISTORY: usize = 240;
@@ -46,6 +51,14 @@ const GAP: u16 = 1;
 #[derive(Clone, PartialEq, Debug)]
 enum Do {
     Home,
+    Map,
+    Filter(usize),
+    Group(String),
+    /// Shows what belongs together with the open item.
+    Family,
+    Part(String),
+    AskStopAll,
+    StartAgain,
     Open(String),
     Show(Form),
     AskStop,
@@ -68,6 +81,8 @@ struct Confirm {
     key: String,
     /// Set after the polite request was ignored.
     force: bool,
+    /// All that will stop, when it is a whole family.
+    all: Vec<String>,
 }
 
 /// What to tell the user after an answer was given.
@@ -101,6 +116,14 @@ pub struct App {
     /// The question that was just answered: its item and its number.
     sent: Option<(String, u64)>,
     results: (Sender<Outcome>, Receiver<Outcome>),
+    map: many::Map,
+    family: bool,
+    /// The item whose family is shown, while others in it are looked at.
+    elder: Option<String>,
+    links: many::Links,
+    welcome: bool,
+    /// Containers that were stopped from here and can be started again.
+    undo: Vec<Container>,
 }
 
 impl App {
@@ -133,6 +156,12 @@ impl App {
             words: None,
             sent: None,
             results: channel(),
+            map: many::Map::default(),
+            family: false,
+            elder: None,
+            links: many::Links::default(),
+            welcome: false,
+            undo: Vec::new(),
         }
     }
 
@@ -163,6 +192,9 @@ impl App {
             }
         }
         self.items = items;
+        if !self.focus || self.parts().len() < 2 {
+            self.family = false;
+        }
         self.ready = true;
         let open = self.asking().map(|j| j.asked);
         self.words = self.words.take().filter(|w| Some(w.0) == open);
@@ -265,11 +297,36 @@ impl App {
         match what {
             Do::Home => {
                 self.focus = false;
+                self.family = false;
+                self.map.on = false;
                 self.confirm = None;
+            }
+            Do::Map => self.show_map(),
+            Do::Filter(n) => self.filter(n),
+            Do::Group(name) => self.group(name),
+            Do::Family => self.show_family(),
+            Do::Part(key) => {
+                self.selected = Some(key);
+                self.confirm = None;
+            }
+            Do::AskStopAll => {
+                let all: Vec<String> = self
+                    .parts()
+                    .iter()
+                    // Editors may hold unsaved work, and an AI tool is the user's own window.
+                    .filter(|i| i.running() && !matches!(i.kind, Kind::Assistant | Kind::Editor))
+                    .map(|i| i.key.clone())
+                    .collect();
+                if let Some(key) = self.selected.clone().filter(|_| !all.is_empty()) {
+                    let force = all.iter().any(|k| self.ignored(k));
+                    self.confirm = Some(Confirm { key, force, all });
+                }
             }
             Do::Open(key) => {
                 self.selected = Some(key);
                 self.focus = true;
+                self.family = false;
+                self.confirm = None;
                 self.typing = false;
             }
             Do::Show(form) => {
@@ -289,32 +346,52 @@ impl App {
                 if !i.running() {
                     return self.say("It has already ended.");
                 }
-                // Docker waits ten seconds by itself before it forces anything.
-                let patience = Duration::from_secs(if i.container.is_some() { 12 } else { 4 });
+                let key = i.key.clone();
                 self.confirm = Some(Confirm {
-                    key: i.key.clone(),
-                    force: self
-                        .stopping
-                        .get(&i.key)
-                        .is_some_and(|t| t.elapsed() > patience),
+                    force: self.ignored(&key),
+                    key,
+                    all: Vec::new(),
                 });
             }
             Do::Stop => {
                 let Some(c) = self.confirm.take() else { return };
-                let Some(i) = self.item(&c.key) else { return };
-                if let Some(b) = &i.container {
-                    let name = i.name.clone();
-                    self.docker.stop(b.id.clone(), name.clone(), c.force);
-                    self.stopping.insert(c.key, Instant::now());
-                    return self.say(format!("Asked Docker to stop {name}."));
+                self.undo.clear();
+                if c.all.is_empty() {
+                    let text = match self.stop(&c.key, c.force) {
+                        Ok(s) | Err(s) => s,
+                    };
+                    return self.say(text);
                 }
-                let (name, n) = (i.name.clone(), procs::stop(&i.members, c.force));
-                if n == 0 {
-                    self.say(format!("{name} could not be stopped."));
-                } else {
-                    self.stopping.insert(c.key, Instant::now());
-                    self.say(format!("Asked {name} to stop."));
+                let mut wrong = Vec::new();
+                for key in &c.all {
+                    // Force was announced, and even then only for those that did not listen.
+                    let force = c.force && self.ignored(key);
+                    wrong.extend(self.stop(key, force).err());
                 }
+                let text = match wrong.len() {
+                    0 if self.undo.is_empty() => format!("Asked all {} to stop.", c.all.len()),
+                    0 => format!(
+                        "Asked all {} to stop. On the main screen, u starts the containers again.",
+                        c.all.len()
+                    ),
+                    n => format!("Asked {} to stop. {}", c.all.len() - n, wrong.join(" ")),
+                };
+                self.say(text);
+            }
+            Do::StartAgain => {
+                let gone = |c: &Container| {
+                    let key = format!("container-{}", c.id);
+                    !self.item(&key).is_some_and(Item::running)
+                };
+                if self.undo.is_empty() {
+                    return;
+                }
+                if !self.undo.iter().all(gone) {
+                    return self.say("Still stopping. Try again in a moment.");
+                }
+                let all = std::mem::take(&mut self.undo);
+                self.say("Starting them again, each after what it needs.");
+                self.docker.start_again(all);
             }
             Do::Keep => self.confirm = None,
             Do::Folder => {
@@ -354,10 +431,42 @@ impl App {
             }
             Do::Page(by) => self.page(by),
             Do::Search => {
+                self.confirm = None;
                 self.focus = false;
+                self.family = false;
+                self.map.on = false;
                 self.typing = true;
             }
         }
+    }
+
+    /// Whether it was asked to stop long enough ago and is still here.
+    fn ignored(&self, key: &str) -> bool {
+        // Docker waits ten seconds by itself before it forces anything.
+        let docker = self.item(key).is_some_and(|i| i.container.is_some());
+        let patience = Duration::from_secs(if docker { 12 } else { 4 });
+        self.stopping
+            .get(key)
+            .is_some_and(|t| t.elapsed() > patience)
+    }
+
+    /// Asks one item to stop and says how that went.
+    fn stop(&mut self, key: &str, force: bool) -> Result<String, String> {
+        let Some(i) = self.item(key) else {
+            return Ok("It has already ended.".into());
+        };
+        let name = i.name.clone();
+        if let Some(c) = i.container.clone() {
+            self.docker.stop(c.id.clone(), name.clone(), force);
+            self.undo.push(c);
+            self.stopping.insert(key.into(), Instant::now());
+            return Ok(format!("Asked Docker to stop {name}."));
+        }
+        if procs::stop(&i.members, force) == 0 {
+            return Err(format!("{name} could not be stopped."));
+        }
+        self.stopping.insert(key.into(), Instant::now());
+        Ok(format!("Asked {name} to stop."))
     }
 
     /// Shows a file in its folder, with the file itself selected where the system can.
@@ -392,6 +501,9 @@ impl App {
             if k.code == KeyCode::Char('c') {
                 self.quit = true;
             }
+            return;
+        }
+        if std::mem::take(&mut self.welcome) {
             return;
         }
         if self.typing {
@@ -437,8 +549,31 @@ impl App {
             return;
         }
         match (k.code, self.focus) {
-            (KeyCode::Char('q'), _) => self.quit = true,
-            (KeyCode::Char('/'), _) => self.act(Do::Search),
+            (KeyCode::Char('q'), _) => return self.quit = true,
+            (KeyCode::Char('/'), _) => return self.act(Do::Search),
+            _ => {}
+        }
+        if self.map.on && !self.focus {
+            return self.map_key(k.code);
+        }
+        if self.focus && self.family {
+            match k.code {
+                KeyCode::Left | KeyCode::Up => self.step_part(-1),
+                KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.step_part(1),
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('f') => self.family = false,
+                KeyCode::Char('a') => self.act(Do::Home),
+                KeyCode::Char('s') => self.act(Do::AskStopAll),
+                KeyCode::Char('m') => self.act(Do::Map),
+                _ => {}
+            }
+            return;
+        }
+        match (k.code, self.focus) {
+            (KeyCode::Char('m'), _) => self.act(Do::Map),
+            (KeyCode::Char('u'), false) => self.act(Do::StartAgain),
+            (KeyCode::Char('f'), true) => self.act(Do::Family),
+            // From a card that was opened on the map, back to the map.
+            (KeyCode::Esc, true) if self.map.on => self.focus = false,
             (KeyCode::Esc | KeyCode::Char('a'), true) => self.act(Do::Home),
             (KeyCode::Esc, false) => self.search.clear(),
             (KeyCode::Left, _) => self.step(-1),
@@ -476,14 +611,15 @@ impl App {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(*k),
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
+                    self.welcome = false;
                     let at = Position::new(m.column, m.row);
                     let hit = self.hits.iter().rev().find(|(r, _)| r.contains(at));
                     if let Some((_, what)) = hit.cloned() {
                         self.act(what);
                     }
                 }
-                MouseEventKind::ScrollDown if !self.focus => self.act(Do::Page(1)),
-                MouseEventKind::ScrollUp if !self.focus => self.act(Do::Page(-1)),
+                MouseEventKind::ScrollDown if !self.focus && !self.map.on => self.act(Do::Page(1)),
+                MouseEventKind::ScrollUp if !self.focus && !self.map.on => self.act(Do::Page(-1)),
                 _ => {}
             },
             _ => {}
@@ -512,11 +648,21 @@ impl App {
             f.render_widget(Paragraph::new("Make this window larger."), area);
             return;
         }
+        if self.welcome {
+            let all = Rect::new(2, 1, area.width - 4, area.height - 2);
+            return self.draw_welcome(f, all);
+        }
         self.header(f, Rect::new(2, 0, area.width - 4, 1));
         let foot = Rect::new(2, area.height - 1, area.width - 4, 1);
         let body = Rect::new(2, 2, area.width - 4, area.height - 4);
         if self.focus && self.current().is_some() {
-            self.close(f, body);
+            if self.family {
+                self.draw_family(f, body);
+            } else {
+                self.close(f, body);
+            }
+        } else if self.map.on {
+            self.draw_map(f, body);
         } else {
             self.everything(f, body);
         }
@@ -527,18 +673,19 @@ impl App {
         let t = self.theme;
         let now = job::now();
         put(f, r, 0, Span::from("termi").bold());
-        let tab = if self.focus {
-            Style::new().bg(t.key)
-        } else {
-            Style::new().bg(t.text).fg(t.ground)
-        };
-        let tab = if t.plain && !self.focus {
-            tab.add_modifier(Modifier::REVERSED)
-        } else {
-            tab
-        };
-        put(f, r, 7, Span::styled(" Everything ", tab));
-        self.hit(r, 7, 12, Do::Home);
+        let tabs = [
+            (7, " Everything ", Do::Home, !self.map.on),
+            (20, " Map ", Do::Map, self.map.on),
+        ];
+        for (x, name, what, on) in tabs {
+            let style = match (on && !self.focus, t.plain) {
+                (true, false) => Style::new().bg(t.text).fg(t.ground),
+                (true, true) => Style::new().add_modifier(Modifier::REVERSED),
+                _ => Style::new().bg(t.key),
+            };
+            put(f, r, x, Span::styled(name, style));
+            self.hit(r, x, name.len() as u16, what);
+        }
 
         let asks = self
             .items
@@ -548,7 +695,7 @@ impl App {
         let count = self.items.iter().filter(|i| i.running()).count();
         let count = format!("{count} running");
         let mut end = r.width.saturating_sub(count.len() as u16);
-        if end > 20 {
+        if end > 27 {
             put(f, r, end, Span::from(count).fg(t.muted));
         }
         if let Some(first) = asks.first() {
@@ -559,13 +706,13 @@ impl App {
             let w = text.len() as u16;
             end = end.saturating_sub(w + 2);
             let open = Do::Open(first.key.clone());
-            if end > 20 {
+            if end > 27 {
                 put(f, r, end, Span::from(text).bg(t.accent).fg(t.ink));
                 self.hit(r, end, w, open);
             }
         }
-        if r.width >= 76 {
-            put(f, r, 22, Span::from("Find"));
+        if r.width >= 82 {
+            put(f, r, 28, Span::from("Find"));
             let hint = "name, port or project";
             let field = if self.search.is_empty() && !self.typing {
                 Span::from(format!(" {hint:<27}")).fg(t.muted)
@@ -573,10 +720,10 @@ impl App {
                 let cursor = if self.typing { "▏" } else { "" };
                 Span::from(format!(" {:<27}", format!("{}{cursor}", self.search)))
             };
-            put(f, r, 27, field.bg(t.card));
-            self.hit(r, 22, 33, Do::Search);
+            put(f, r, 33, field.bg(t.card));
+            self.hit(r, 28, 33, Do::Search);
         } else if self.typing || !self.search.is_empty() {
-            put(f, r, 21, Span::from(format!("/{}", self.search)));
+            put(f, r, 26, Span::from(format!("/{}", self.search)));
         }
     }
 
@@ -601,6 +748,9 @@ impl App {
             (i.running(), !i.ports.is_empty() && i.kind != Kind::Database)
         });
         let landed = self.current().is_some_and(|i| !view::places(i).is_empty());
+        let related = self
+            .current()
+            .is_some_and(|i| crate::links::family(&self.items, i).len() > 1);
         let (choices, typing) = self
             .asking()
             .map_or((0, false), |j| (j.choices.len().min(9), j.typing));
@@ -625,12 +775,33 @@ impl App {
                 ("s", "stop", Some(Do::AskStop)),
                 ("q", "quit", None),
             ]
+        } else if self.focus && self.family {
+            &[
+                ("← →", "choose", None),
+                (
+                    "Enter",
+                    "open",
+                    Some(Do::Open(self.selected.clone().unwrap_or_default())),
+                ),
+                ("s", "stop all", Some(Do::AskStopAll)),
+                ("a", "everything", Some(Do::Home)),
+                ("q", "quit", None),
+            ]
+        } else if self.map.on && !self.focus {
+            &[
+                ("← →", "change what stands out", None),
+                ("↑ ↓", "choose", None),
+                ("Enter", "open", None),
+                ("a", "everything", Some(Do::Home)),
+                ("q", "quit", None),
+            ]
         } else if self.focus {
             &[
                 ("a", "everything", Some(Do::Home)),
                 ("← →", "next", None),
                 ("v", "change view", None),
                 ("s", "stop", Some(Do::AskStop)),
+                ("f", "family", Some(Do::Family)),
                 (
                     "o",
                     if landed {
@@ -648,6 +819,8 @@ impl App {
                 ("arrows", "choose", None),
                 ("Enter", "open", None),
                 ("/", "find", Some(Do::Search)),
+                ("m", "map", Some(Do::Map)),
+                ("u", "start again", Some(Do::StartAgain)),
                 ("n", "next page", Some(Do::Page(1))),
                 ("q", "quit", None),
             ]
@@ -655,7 +828,10 @@ impl App {
         let mut x = 0;
         for (key, what, hit) in keys {
             let w = (key.chars().count() + what.len() + 3) as u16;
-            let useless = (*what == "answer" && choices == 0)
+            let alone = *what == "family" && !related;
+            let useless = alone
+                || (*what == "start again" && self.undo.is_empty())
+                || (*what == "answer" && choices == 0)
                 || (*what == "type an answer" && !typing)
                 || (*what == "stop" && !alive)
                 || (*what == "open in browser" && !address);
@@ -685,6 +861,9 @@ impl App {
         let n = self.shown().len();
         if n == 0 {
             return self.nothing(f, r);
+        }
+        if t.plain {
+            return self.draw_list(f, r);
         }
         let columns = ((r.width + GAP) / (CARD_W + GAP)).max(1);
         let rows = ((r.height + GAP) / (CARD_H + GAP)).max(1);
@@ -729,15 +908,16 @@ impl App {
                 Line::from("Press Esc to clear the search.").fg(t.muted),
             ]
         } else {
-            vec![
-                Line::from("Nothing is running yet.").bold(),
+            let words = vec![
+                Line::from("Nothing is running.").bold(),
+                Line::from("Leave this open and it wakes when something starts.").fg(t.muted),
                 Line::default(),
-                Line::from("Start something, and it shows up here on its own.").fg(t.muted),
                 Line::from(vec![
-                    Span::from("To see its progress too, start it with ").fg(t.muted),
-                    Span::from("termi run npm install").bold(),
+                    Span::from("Or start something in another window: ").fg(t.muted),
+                    Span::from("termi run npm start").bold(),
                 ]),
-            ]
+            ];
+            return self.draw_face(f, r, true, words);
         };
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), r);
     }
@@ -834,7 +1014,6 @@ impl App {
 
     /// Draws an item in its form and returns how to read it.
     fn picture(&mut self, f: &mut Frame, r: Rect, i: &Item, now: u64) -> String {
-        let t = self.theme;
         let form = view::form(i, &self.config);
         if form == Form::Log {
             if let Some(c) = &i.container {
@@ -884,6 +1063,12 @@ impl App {
             forms::apply(&m, &mut g, self.frame);
             note = m.note().into();
         }
+        self.dots(f, r, &g);
+        note
+    }
+
+    fn dots(&self, f: &mut Frame, r: Rect, g: &Grid) {
+        let t = self.theme;
         let buf = f.buffer_mut();
         for y in 0..g.rows() {
             for x in 0..g.cols() {
@@ -899,7 +1084,6 @@ impl App {
                 }
             }
         }
-        note
     }
 
     fn log(&self, f: &mut Frame, r: Rect, i: &Item) -> String {
@@ -1019,7 +1203,7 @@ impl App {
                 text += &format!(" localhost:{} will stop answering.", p.number);
             }
             if i.container.is_some() {
-                text += " It stays in Docker, so you can start it again there.";
+                text += " It stays in Docker, and u on the main screen starts it again.";
             }
             at.text(f, Line::from(text).bold());
             at.y += 1;
@@ -1188,6 +1372,16 @@ fn settings_changed_at() -> Option<SystemTime> {
     std::fs::metadata(Config::path()).ok()?.modified().ok()
 }
 
+/// Whether nobody has opened termi here before.
+fn first_time() -> bool {
+    let mark = crate::config::state_dir().join("welcomed");
+    if mark.exists() {
+        return false;
+    }
+    // Without a place to remember it, a greeting each time would only be in the way.
+    job::make_dir().is_ok() && std::fs::write(mark, "").is_ok()
+}
+
 /// Shows the screen until the user leaves.
 pub fn show() -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
@@ -1208,6 +1402,7 @@ fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut settings = settings_changed_at();
     let mut checked = Instant::now();
     app.docker = Watcher::start();
+    app.welcome = first_time();
     let found = watch_processes(app.docker.clone());
     let mut seen = true;
     let mut last = Instant::now();
@@ -1424,6 +1619,116 @@ mod tests {
         let mut a = asking(&[], false, true);
         assert!(a.asking().is_none());
         assert!(text(&mut a, 132, 40).contains("never takes passwords"));
+    }
+
+    #[test]
+    fn the_map_lists_what_stands_out() {
+        let mut a = app(30);
+        for (n, i) in a.items.iter_mut().enumerate() {
+            i.project = Some(["shop", "docs", "notes"][n % 3].into());
+            i.cpu = 0.0;
+        }
+        a.items[4].cpu = 90.0;
+        press(&mut a, KeyCode::Char('m'));
+        for (w, h) in [(24, 8), (60, 20), (132, 42), (220, 70)] {
+            text(&mut a, w, h);
+        }
+        let map = text(&mut a, 132, 42);
+        assert!(
+            map.contains("All is well") && map.contains("shop 10"),
+            "{map}"
+        );
+        press(&mut a, KeyCode::Right);
+        assert!(text(&mut a, 132, 42).contains("thing 4"));
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.selected.as_deref(), Some("4"));
+        press(&mut a, KeyCode::Esc);
+        assert!(a.map.on && !a.focus);
+        press(&mut a, KeyCode::Esc);
+        assert!(!a.map.on);
+    }
+
+    #[test]
+    fn a_family_stops_only_after_a_yes() {
+        let mut a = app(11);
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('f'));
+        for (w, h) in [(24, 8), (60, 20), (132, 42)] {
+            text(&mut a, w, h);
+        }
+        assert!(text(&mut a, 132, 42).contains("3 more parts"));
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.selected.as_deref(), Some("1"));
+        press(&mut a, KeyCode::Char('s'));
+        assert!(text(&mut a, 132, 42).contains("Stop all 11 of these?"));
+        press(&mut a, KeyCode::Char('n'));
+        assert!(a.confirm.is_none() && a.stopping.is_empty());
+    }
+
+    #[test]
+    fn a_question_that_is_out_of_sight_is_gone() {
+        for leave in [
+            Do::Map,
+            Do::Search,
+            Do::Home,
+            Do::Family,
+            Do::Open("2".into()),
+            Do::Part("2".into()),
+        ] {
+            let mut a = app(4);
+            press(&mut a, KeyCode::Enter);
+            press(&mut a, KeyCode::Char('f'));
+            press(&mut a, KeyCode::Char('s'));
+            assert!(a.confirm.is_some());
+            a.act(leave.clone());
+            press(&mut a, KeyCode::Enter);
+            assert!(a.confirm.is_none() && a.stopping.is_empty(), "{leave:?}");
+        }
+    }
+
+    #[test]
+    fn yes_stops_the_family_and_nobody_else() {
+        let mut children: Vec<_> = (0..4)
+            .map(|_| Command::new("sleep").arg("30").spawn().unwrap())
+            .collect();
+        let mut system = sysinfo::System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let mut a = app(4);
+        for (c, i) in children.iter().zip(&mut a.items) {
+            let p = system.process(sysinfo::Pid::from_u32(c.id())).unwrap();
+            i.members = vec![(c.id(), p.start_time())];
+        }
+        // One belongs elsewhere, and one is an editor.
+        a.items[2].root = Some("/elsewhere/shop".into());
+        a.items[3].kind = Kind::Editor;
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('f'));
+        press(&mut a, KeyCode::Char('s'));
+        let asked = text(&mut a, 132, 42);
+        assert!(asked.contains("thing 0, thing 1") && asked.contains("Editors stay open"));
+        press(&mut a, KeyCode::Char('y'));
+        for c in &mut children[..2] {
+            assert!(!c.wait().unwrap().success());
+        }
+        for c in &mut children[2..] {
+            assert!(c.try_wait().unwrap().is_none());
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_plain_terminal_gets_a_list() {
+        let mut a = app(4);
+        a.theme.plain = true;
+        let list = text(&mut a, 100, 30);
+        assert!(
+            list.contains("[WORKING]") && list.contains("[######--------]"),
+            "{list}"
+        );
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.selected.as_deref(), Some("1"));
     }
 
     #[test]

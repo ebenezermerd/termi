@@ -22,6 +22,7 @@ use std::{
 
 const PROJECT: &str = "com.docker.compose.project";
 const FOLDER: &str = "com.docker.compose.project.working_dir";
+const NEEDS: &str = "com.docker.compose.depends_on";
 const SERVICE: &str = "com.docker.compose.service";
 /// A container that failed longer ago than this is old news.
 const RECENT: u64 = 3600;
@@ -46,6 +47,9 @@ pub struct Container {
     pub image: String,
     pub kind: Kind,
     pub project: Option<String>,
+    /// Its name within the project, and the ones it needs before it starts.
+    pub service: Option<String>,
+    pub needs: Vec<String>,
     pub folder: Option<PathBuf>,
     pub ports: BTreeSet<Port>,
     pub condition: Condition,
@@ -211,6 +215,12 @@ fn describe(l: Listed) -> Option<Container> {
         name,
         image: l.image,
         project,
+        service: label(SERVICE),
+        needs: label(NEEDS).map_or_else(Vec::new, |n| {
+            // Each one looks like "db:service_started:false".
+            let name = |s: &str| s.split(':').next().unwrap_or(s).to_string();
+            n.split(',').map(name).collect()
+        }),
         folder: label(FOLDER).map(PathBuf::from).filter(|p| p.is_dir()),
         ports: l
             .ports
@@ -478,6 +488,31 @@ pub fn stop(id: &str, force: bool) -> io::Result<()> {
     ask(&socket, "POST", &path, Duration::from_secs(30)).map(|_| ())
 }
 
+pub fn start(id: &str) -> io::Result<()> {
+    let socket = sockets()
+        .into_iter()
+        .find(|s| UnixStream::connect(s).is_ok())
+        .ok_or_else(|| io::Error::other("Docker is not running"))?;
+    let path = format!("/containers/{id}/start");
+    ask(&socket, "POST", &path, Duration::from_secs(30)).map(|_| ())
+}
+
+/// Puts what others need first.
+pub fn in_order(mut left: Vec<Container>) -> Vec<Container> {
+    let mut all = Vec::new();
+    while !left.is_empty() {
+        let ready = |c: &Container| {
+            !left
+                .iter()
+                .any(|o| o.id != c.id && o.service.as_ref().is_some_and(|s| c.needs.contains(s)))
+        };
+        // Two that need each other can start in any order.
+        let next = left.iter().position(ready).unwrap_or(0);
+        all.push(left.remove(next));
+    }
+    all
+}
+
 #[derive(Default)]
 struct Shared {
     found: Vec<Container>,
@@ -542,6 +577,20 @@ impl Watcher {
         });
     }
 
+    /// Starts containers again, each one after those it needs.
+    pub fn start_again(&self, all: Vec<Container>) {
+        let shared = self.clone();
+        thread::spawn(move || {
+            for c in in_order(all) {
+                if let Err(e) = start(&c.id) {
+                    let text = format!("{} could not be started: {e}", c.name);
+                    shared.lock().problems.push(text);
+                    break;
+                }
+            }
+        });
+    }
+
     pub fn problem(&self) -> Option<String> {
         self.lock().problems.pop()
     }
@@ -557,7 +606,7 @@ pub mod tests {
             "State":"{state}","Status":"{status}",
             "Ports":[{{"IP":"127.0.0.1","PrivatePort":5432,"PublicPort":5442,"Type":"tcp"}},
             {{"PrivatePort":9000,"Type":"tcp"}}],
-            "Labels":{{"{PROJECT}":"shop","{SERVICE}":"db","{FOLDER}":"/no/such/folder"}}}}"#
+            "Labels":{{"{PROJECT}":"shop","{SERVICE}":"db","{NEEDS}":"cache:service_started:false,mail:service_healthy:true","{FOLDER}":"/no/such/folder"}}}}"#
         );
         describe(serde_json::from_str(&text).unwrap())
     }
@@ -704,5 +753,25 @@ pub mod tests {
         // 50 ms of work in at least 100 ms.
         assert!(c.cpu > 1.0 && c.cpu <= 50.5, "{}", c.cpu);
         assert_eq!(c.memory, 200);
+    }
+
+    #[test]
+    fn containers_start_after_what_they_need() {
+        let make = |name: &str, needs: &[&str]| {
+            let mut c = listed("running", "Up 2 hours").unwrap();
+            c.id = name.into();
+            c.service = Some(name.into());
+            c.needs = needs.iter().map(|n| n.to_string()).collect();
+            c
+        };
+        let all = vec![
+            make("web", &["api"]),
+            make("api", &["db", "gone"]),
+            make("db", &[]),
+        ];
+        let order: Vec<String> = in_order(all).into_iter().map(|c| c.id).collect();
+        assert_eq!(order, ["db", "api", "web"]);
+        let round = vec![make("a", &["b"]), make("b", &["a"])];
+        assert_eq!(in_order(round).len(), 2);
     }
 }

@@ -80,7 +80,7 @@ fn list() {
     for i in items {
         let ports: Vec<String> = i.ports.iter().map(|p| format!(":{}", p.number)).collect();
         let line = format!(
-            "{:<24} {:<9} {:<13} {:<22} {:<14} {:>6} {:>8}  {}",
+            "{:<24} {:<14} {:<13} {:<22} {:<14} {:>6} {:>8}  {}",
             i.name,
             view::state(&i, now).word(),
             i.kind.words(),

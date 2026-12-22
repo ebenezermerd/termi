@@ -46,8 +46,12 @@ pub struct Item {
     pub name: String,
     pub kind: Kind,
     pub project: Option<String>,
+    /// The folder of its project. Two projects can have the same name.
+    pub root: Option<PathBuf>,
     pub folder: Option<PathBuf>,
     pub by: String,
+    /// The AI tool that started it.
+    pub starter: Option<u32>,
     pub ports: BTreeSet<Port>,
     pub cpu: f32,
     pub memory: u64,
@@ -58,8 +62,8 @@ pub struct Item {
     pub landed: Vec<Place>,
     /// Processor time of all its processes since they started, in milliseconds.
     pub work: u64,
-    /// The program that has the port this one could not get.
-    pub rival: Option<String>,
+    /// The port this one could not get, and the program that has it.
+    pub rival: Option<(u16, String)>,
 }
 
 impl Item {
@@ -250,13 +254,16 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 Kind::Script | Kind::Other if !ports.is_empty() => Kind::Server,
                 k => k,
             };
+            let (by, starter) = started_by(top, &by_pid, &roles);
             Some(Item {
                 key: job.map_or_else(|| format!("{pid}-{}", top.start), |j| j.id.clone()),
                 pid,
                 name,
                 kind,
                 project: None,
-                by: started_by(top, &by_pid, &roles),
+                root: None,
+                by,
+                starter,
                 ports,
                 cpu: members.iter().map(|p| p.cpu).sum(),
                 memory: members.iter().map(|p| p.memory).sum(),
@@ -320,7 +327,9 @@ pub fn add_containers(items: &mut Vec<Item>, found: Vec<Container>, now: u64) {
         kind: c.kind,
         project: c.project.clone(),
         folder: c.folder.clone(),
+        root: c.folder.as_deref().and_then(project),
         by: "Docker".into(),
+        starter: None,
         ports: c.ports.clone(),
         cpu: c.cpu,
         memory: c.memory,
@@ -352,6 +361,8 @@ fn without_process(j: &Job) -> Item {
         name,
         kind,
         project: None,
+        root: None,
+        starter: None,
         folder: Some(j.folder.clone()),
         by: if j.by.is_empty() {
             "Not known".into()
@@ -390,7 +401,11 @@ fn order(i: &Item) -> u8 {
     }
 }
 
-fn started_by(p: &Raw, by_pid: &HashMap<u32, &Raw>, roles: &HashMap<u32, Role>) -> String {
+fn started_by(
+    p: &Raw,
+    by_pid: &HashMap<u32, &Raw>,
+    roles: &HashMap<u32, Role>,
+) -> (String, Option<u32>) {
     let mut shell = None;
     let mut at = p;
     for _ in 0..64 {
@@ -399,8 +414,9 @@ fn started_by(p: &Raw, by_pid: &HashMap<u32, &Raw>, roles: &HashMap<u32, Role>) 
         };
         match roles[&parent.pid] {
             Role::Assistant => {
-                return known::lookup(&parent.command)
-                    .map_or_else(String::new, |k| k.0.to_string());
+                let name =
+                    known::lookup(&parent.command).map_or_else(String::new, |k| k.0.to_string());
+                return (name, Some(parent.pid));
             }
             Role::Host if shell.is_none() => {
                 let name = known::program(&parent.command);
@@ -412,14 +428,14 @@ fn started_by(p: &Raw, by_pid: &HashMap<u32, &Raw>, roles: &HashMap<u32, Role>) 
             }
             Role::App if shell.is_none() => {
                 if let Some(app) = app_name(parent) {
-                    return app;
+                    return (app, None);
                 }
             }
             _ => {}
         }
         at = parent;
     }
-    shell.unwrap_or_else(|| "Not known".into())
+    (shell.unwrap_or_else(|| "Not known".into()), None)
 }
 
 /// Names whoever started this copy of termi, such as "Claude Code".
@@ -431,7 +447,7 @@ pub fn who_started_this() -> String {
     let roles = raw.iter().map(|p| (p.pid, role(p))).collect();
     by_pid
         .get(&std::process::id())
-        .map_or_else(String::new, |p| started_by(p, &by_pid, &roles))
+        .map_or_else(String::new, |p| started_by(p, &by_pid, &roles).0)
 }
 
 /// Reads the process table. Keep one of these, because CPU use needs two readings.
@@ -439,7 +455,7 @@ pub struct Scanner {
     system: System,
     uid: u32,
     ports: HashMap<u32, BTreeSet<Port>>,
-    projects: HashMap<PathBuf, Option<String>>,
+    projects: HashMap<PathBuf, Option<PathBuf>>,
     trails: HashMap<String, Trail>,
     round: u32,
 }
@@ -485,11 +501,13 @@ impl Scanner {
         let mut items = fold(&raw, &job::read_all(), job::now());
         for i in &mut items {
             if let Some(folder) = &i.folder {
-                i.project = self
+                i.root = self
                     .projects
                     .entry(folder.clone())
                     .or_insert_with(|| project(folder))
                     .clone();
+                let name = i.root.as_ref().and_then(|r| r.file_name());
+                i.project = name.map(|n| n.to_string_lossy().into_owned());
             }
         }
         self.follow_downloads(&mut items);
@@ -568,8 +586,9 @@ fn name_rivals(items: &mut [Item]) {
         .flat_map(|i| i.ports.iter().map(|p| (p.number, i.name.clone())))
         .collect();
     for i in items {
-        let port = i.job.as_ref().and_then(Job::wanted_port);
-        i.rival = port.and_then(|p| holders.get(&p).cloned());
+        let Some(j) = &i.job else { continue };
+        let mut ports = j.wanted_port().into_iter().chain(j.numbers());
+        i.rival = ports.find_map(|p| Some((p, holders.get(&p)?.clone())));
     }
 }
 
@@ -584,7 +603,7 @@ fn in_container(pid: u32) -> bool {
 }
 
 /// The project a folder belongs to: the nearest one under version control.
-fn project(folder: &Path) -> Option<String> {
+fn project(folder: &Path) -> Option<PathBuf> {
     let home = home();
     let inside: Vec<&Path> = folder
         .ancestors()
@@ -598,7 +617,7 @@ fn project(folder: &Path) -> Option<String> {
     };
     holds(&[".git"])
         .or_else(|| holds(&["package.json", "Cargo.toml", "pyproject.toml", "go.mod"]))
-        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .map(Path::to_path_buf)
 }
 
 /// Asks the members of an item to stop. Returns how many were asked.

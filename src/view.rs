@@ -176,6 +176,11 @@ fn results(j: &Job) -> Option<&Report> {
     (r.bad > 0 || !j.failed()).then_some(r)
 }
 
+/// The share that is done, when it is known.
+pub fn share(i: &Item) -> Option<f64> {
+    progress(i).map(Progress::share)
+}
+
 /// The drawings that make sense for an item. The first is the default.
 pub fn views(i: &Item) -> Vec<Form> {
     use Form::*;
@@ -565,7 +570,7 @@ pub fn say(i: &Item, now: u64) -> String {
         ),
         State::Blocked => {
             match (j.wanted_port(), &i.rival) {
-                (Some(port), Some(name)) => format!(
+                (_, Some((port, name))) => format!(
                     "{what} It could not start, because {name} has port {port}. Stop {name} or give this one another port."
                 ),
                 (Some(port), None) => format!(
@@ -727,6 +732,8 @@ pub mod tests {
             project: Some("shop".into()),
             folder: Some("/code/shop".into()),
             by: "Claude Code".into(),
+            root: Some("/code/shop".into()),
+            starter: None,
             ports: Default::default(),
             cpu: 3.0,
             memory: 240_000_000,
@@ -855,7 +862,14 @@ pub mod tests {
         );
         let mut i = ended(1, &taken);
         assert!(say(&i, 160).contains("port 3000 was taken"));
-        i.rival = Some("Vite".into());
+        // A number that nobody proved to be a port is not called one.
+        let mut j = i.job.clone().unwrap();
+        j.signs.taken = Some(0);
+        j.command = ["serve", "--timeout", "300"].map(String::from).into();
+        assert_eq!((j.wanted_port(), j.numbers()), (None, vec![300]));
+        j.command = ["serve", "--port", "8080"].map(String::from).into();
+        assert_eq!(j.wanted_port(), Some(8080));
+        i.rival = Some((3000, "Vite".into()));
         assert!(say(&i, 160).contains("Vite has port 3000"));
 
         let mut j = job(5.0);

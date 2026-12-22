@@ -36,6 +36,8 @@ The command behaves as it always does. termi passes its output, your typing and 
 |---|---|
 | Arrows, Enter or a click | Choose and open |
 | `/` | Find by name, port or project |
+| `m` | Show the map of all programs |
+| `f` | Show what belongs together with it |
 | `v` | Change the drawing. termi remembers it for that kind of process |
 | `s` | Stop it. termi always asks first |
 | `1` to `9` | Answer a question it asks. `Enter` lets you type an answer, `d` leaves its default |
@@ -66,6 +68,16 @@ With `termi run`, some jobs get a drawing of their own:
 * **Screen** for a program that fills its window, such as an editor. termi keeps a copy of that screen, readable only by you, until the program closes.
 
 Connections such as `ssh` are drawn as a **Tunnel**.
+
+### Many programs at once
+
+Press `m` for the **map**. Each group of stars is a project and each star is one program. Four filters mark what is worth a look, busy, forgotten or open to other devices.
+
+Open a card and press `f` for its **family**: the programs of the same project, or all that an AI tool started. Lines show who is connected to whom right now, and which ones would notice if one stopped. `s` stops the whole family, after it has named each one and you confirm. Editors stay open. Containers you stopped can be started again with `u`, each after what it needs.
+
+Connections inside Docker cannot be seen, so there termi shows what the project file says is needed.
+
+A terminal without dots or colour gets a plain list.
 
 ### What the words on a card mean
 
