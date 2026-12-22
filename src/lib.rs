@@ -9,6 +9,7 @@ pub mod job;
 pub mod known;
 pub mod procs;
 pub mod progress;
+pub mod question;
 pub mod run;
 pub mod theme;
 pub mod view;

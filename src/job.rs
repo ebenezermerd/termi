@@ -1,6 +1,6 @@
 //! The record that `termi run` keeps for each job, and that the screen reads.
 
-use crate::{config::state_dir, forms::Progress};
+use crate::{config::state_dir, forms::Progress, question};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -35,6 +35,14 @@ pub struct Job {
     pub lines: usize,
     pub tail: Vec<String>,
     pub question: Option<String>,
+    /// Answers it offers, in its own order.
+    pub choices: Vec<String>,
+    /// Whether it takes words of the user's own.
+    pub typing: bool,
+    /// Whether it asks for a password or a code.
+    pub secret: bool,
+    /// Whether `termi run` can hand over an answer.
+    pub listens: bool,
     pub last_output: u64,
 }
 
@@ -48,17 +56,27 @@ pub fn dir() -> PathBuf {
     state_dir().join("jobs")
 }
 
+/// Makes the jobs folder, which only its owner may open.
+pub fn make_dir() -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir())
+}
+
 impl Job {
     fn path(&self) -> PathBuf {
         dir().join(format!("{}.json", self.id))
     }
 
+    /// Whether termi can answer the question for the user.
+    pub fn answerable(&self) -> bool {
+        self.listens && !self.secret && (self.typing || !self.choices.is_empty())
+    }
+
     /// Writes the record so that a reader never sees half of it.
     pub fn save(&self) -> io::Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir())?;
+        make_dir()?;
         let next = self.path().with_extension("new");
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -103,6 +121,7 @@ pub fn tidy() {
             let _ = fs::remove_file(job.path());
         }
     }
+    question::tidy();
     // Half written files, left behind when the power goes.
     for file in fs::read_dir(dir()).into_iter().flatten().flatten() {
         let old = file

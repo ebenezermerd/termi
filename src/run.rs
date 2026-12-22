@@ -4,16 +4,20 @@ use crate::{
     job::{self, Job, TAIL},
     procs,
     progress::{self, Lines, Output},
+    question::{self, Answer, Question, Reply},
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use signal_hook::{consts::signal, iterator::Signals};
 use std::{
     io::{self, IsTerminal, Read, Write},
+    num::NonZeroU16,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
     thread,
     time::{Duration, Instant},
@@ -22,16 +26,65 @@ use std::{
 enum Event {
     Output(usize, Vec<u8>),
     Answered,
+    Size(u16, u16),
+    Answer(question::Asked),
     By(String),
     Exit(i32),
+}
+
+/// The way to type into the command.
+struct Keyboard {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    terminal: OwnedFd,
+}
+
+impl Keyboard {
+    fn press(&self, keys: &str) -> Result<(), String> {
+        let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        w.write_all(keys.as_bytes())
+            .and_then(|()| w.flush())
+            .map_err(|e| format!("The answer could not be typed: {e}"))
+    }
+
+    /// Whether the command reads whole lines, and whether typing is hidden.
+    fn mode(&self) -> (bool, bool) {
+        // SAFETY: an all zero termios is valid, and the descriptor is open.
+        let flags = unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(self.terminal.as_raw_fd(), &mut t) != 0 {
+                return (false, false);
+            }
+            t.c_lflag
+        };
+        let lines = flags & libc::ICANON != 0;
+        (lines, lines && flags & libc::ECHO == 0)
+    }
+}
+
+/// An answer on its way. Each step waits until the screen shows the last one.
+struct Sending {
+    step: Step,
+    since: Instant,
+    reply: Sender<Result<(), String>>,
+}
+
+enum Step {
+    /// The arrow keys were pressed. Return follows once this choice is pointed at.
+    Point(String),
+    /// The words were typed. Return follows if the question is still there.
+    Return(String),
 }
 
 struct Recorder {
     job: Job,
     lines: [Lines; 2],
-    /// Finished lines since the user last pressed Return.
-    since_answer: Vec<String>,
-    interactive: bool,
+    /// A copy of the command's screen, kept while it has a terminal.
+    screen: Option<vt100::Parser>,
+    keyboard: Option<Keyboard>,
+    asked: Option<Question>,
+    /// It was answered and has not said anything since.
+    answered: bool,
+    sending: Option<Sending>,
     dirty: bool,
     saved: Instant,
     heard: Instant,
@@ -39,6 +92,8 @@ struct Recorder {
 
 impl Recorder {
     fn output(&mut self, stream: usize, data: &[u8]) {
+        self.on_screen(|s| s.process(data));
+        self.answered = false;
         for o in self.lines[stream].feed(data) {
             let (text, redraw) = match o {
                 Output::Line(s) => (s, false),
@@ -50,10 +105,6 @@ impl Recorder {
             self.progress(&text);
             if !redraw {
                 self.job.lines += 1;
-                self.since_answer.push(text.clone());
-                if self.since_answer.len() > 12 {
-                    self.since_answer.remove(0);
-                }
                 self.job.tail.push(text);
                 if self.job.tail.len() > TAIL {
                     self.job.tail.remove(0);
@@ -62,7 +113,7 @@ impl Recorder {
         }
         let partial = self.lines[stream].partial();
         self.progress(&partial);
-        self.job.question = None;
+        self.ask(None);
         self.job.last_output = job::now();
         self.heard = Instant::now();
         self.dirty = true;
@@ -80,24 +131,72 @@ impl Recorder {
         }
     }
 
+    /// A mistake in reading the screen must never stop the user's command.
+    fn on_screen(&mut self, act: impl FnOnce(&mut vt100::Parser)) {
+        if let Some(mut screen) = self.screen.take() {
+            // Its message would land in the middle of the command's own output.
+            let loud = take_hook();
+            set_hook(Box::new(|_| {}));
+            let fine = catch_unwind(AssertUnwindSafe(|| act(&mut screen))).is_ok();
+            set_hook(loud);
+            if fine {
+                self.screen = Some(screen);
+            }
+        }
+    }
+
+    /// The rows of the screen, and the one with the cursor.
+    fn rows(&self) -> Option<(Vec<String>, usize)> {
+        let s = self.screen.as_ref()?.screen();
+        // A program that fills the screen, such as an editor, is not asking.
+        if s.alternate_screen() {
+            return None;
+        }
+        let (_, cols) = s.size();
+        let cursor = s.cursor_position().0 as usize;
+        let mut rows: Vec<String> = Vec::new();
+        let mut at = 0;
+        let mut joined = false;
+        for (y, text) in s.rows(0, cols.get()).enumerate() {
+            match rows.last_mut().filter(|_| joined) {
+                Some(last) => last.push_str(&text),
+                None => rows.push(text),
+            }
+            if y == cursor {
+                at = rows.len() - 1;
+            }
+            joined = s.row_wrapped(y as u16);
+        }
+        Some((rows, at))
+    }
+
+    fn look(&self) -> Option<Question> {
+        let hidden = self.keyboard.as_ref()?.mode().1;
+        let (rows, cursor) = self.rows()?;
+        question::read(&rows, cursor, hidden)
+    }
+
+    fn ask(&mut self, q: Option<Question>) {
+        let j = &mut self.job;
+        j.question = q.as_ref().map(|q| q.text.clone());
+        j.choices = q
+            .iter()
+            .flat_map(|q| &q.choices)
+            .map(|c| c.name.clone())
+            .collect();
+        j.typing = q.as_ref().is_some_and(|q| q.typing);
+        j.secret = q.as_ref().is_some_and(|q| q.secret);
+        self.asked = q;
+        self.dirty = true;
+    }
+
     /// Runs a few times a second.
     fn tick(&mut self) {
-        let silent = self.heard.elapsed();
-        if self.interactive && self.job.question.is_none() && silent > Duration::from_millis(700) {
-            let partial = self.lines[0].partial();
-            let menu = self
-                .since_answer
-                .iter()
-                .rev()
-                .find(|l| l.trim_start().starts_with(['?', '◆']));
-            let found = if progress::asks(&partial) {
-                Some(partial)
-            } else {
-                menu.cloned()
-            };
-            if found.is_some() {
-                self.job.question = found;
-                self.dirty = true;
+        self.carry_on();
+        let silent = self.heard.elapsed() > Duration::from_millis(700);
+        if silent && !self.answered && self.asked.is_none() && self.sending.is_none() {
+            if let Some(q) = self.look() {
+                self.ask(Some(q));
             }
         }
         if self.dirty && self.saved.elapsed() > Duration::from_millis(300) {
@@ -106,9 +205,117 @@ impl Recorder {
     }
 
     fn answered(&mut self) {
-        self.since_answer.clear();
-        self.job.question = None;
-        self.dirty = true;
+        self.answered = true;
+        self.ask(None);
+    }
+
+    /// Types an answer that was given in termi.
+    fn answer(&mut self, a: Answer, reply: Sender<Result<(), String>>) {
+        match self.type_answer(a) {
+            Ok(Some(step)) => {
+                self.sending = Some(Sending {
+                    step,
+                    since: Instant::now(),
+                    reply,
+                });
+            }
+            Ok(None) => {
+                self.answered();
+                let _ = reply.send(Ok(()));
+            }
+            Err(why) => {
+                let _ = reply.send(Err(why));
+            }
+        }
+    }
+
+    fn type_answer(&mut self, a: Answer) -> Result<Option<Step>, String> {
+        let gone = || "It is no longer asking that.".to_string();
+        if self.sending.is_some() {
+            return Err("Another answer is on its way.".into());
+        }
+        let keyboard = self.keyboard.as_ref().ok_or_else(gone)?;
+        let (whole_lines, hidden) = keyboard.mode();
+        let q = self.asked.as_ref().filter(|q| q.text == a.question);
+        let q = q.ok_or_else(gone)?;
+        if q.secret || hidden {
+            return Err("termi does not type passwords. Use its own window.".into());
+        }
+        let text = match a.reply {
+            Reply::Text(t) if q.typing => t.chars().filter(|c| !c.is_control()).collect(),
+            Reply::Text(_) => return Err(gone()),
+            Reply::Choice(name) => {
+                let to = q.choices.iter().position(|c| c.name == name);
+                let to = to.ok_or_else(gone)?;
+                if let Some(at) = q.at {
+                    let screen = self.screen.as_ref().ok_or_else(gone)?.screen();
+                    let start = if screen.application_cursor() {
+                        "\x1bO"
+                    } else {
+                        "\x1b["
+                    };
+                    let key = match (q.sideways, to > at) {
+                        (false, true) => "B",
+                        (false, false) => "A",
+                        (true, true) => "C",
+                        (true, false) => "D",
+                    };
+                    keyboard.press(&format!("{start}{key}").repeat(to.abs_diff(at)))?;
+                    return Ok(Some(Step::Point(name)));
+                }
+                q.choices[to].keys.clone()
+            }
+        };
+        if whole_lines || text.is_empty() {
+            keyboard.press(&format!("{text}\r"))?;
+            return Ok(None);
+        }
+        keyboard.press(&text)?;
+        Ok(Some(Step::Return(q.text.clone())))
+    }
+
+    /// Finishes an answer once the screen shows that it was understood.
+    fn carry_on(&mut self) {
+        let Some(s) = &self.sending else { return };
+        let waited = s.since.elapsed();
+        if waited < Duration::from_millis(150) {
+            return;
+        }
+        let ready = match &s.step {
+            Step::Point(name) => {
+                let there = self
+                    .look()
+                    .is_some_and(|q| q.at.is_some_and(|at| q.choices[at].name == *name));
+                if !there && waited < Duration::from_millis(1200) {
+                    return;
+                }
+                if there {
+                    Ok(true)
+                } else {
+                    Err("It did not move to that choice, so nothing was chosen.".to_string())
+                }
+            }
+            // Some commands take a single key. Return would answer their next question.
+            Step::Return(text) => {
+                let start: String = text.chars().take(40).collect();
+                let near = self.rows().is_some_and(|(rows, at)| {
+                    rows[at.saturating_sub(1)..=at]
+                        .iter()
+                        .any(|r| r.contains(&start))
+                });
+                Ok(near)
+            }
+        };
+        let result = ready.and_then(|press| match &self.keyboard {
+            Some(k) if press => k.press("\r"),
+            _ => Ok(()),
+        });
+        if result.is_ok() {
+            self.answered();
+        }
+        if let Some(s) = self.sending.take() {
+            let _ = s.reply.send(result);
+        }
     }
 
     fn save(&mut self) {
@@ -126,7 +333,8 @@ impl Recorder {
                 self.job.tail.push(rest);
             }
         }
-        self.job.question = None;
+        self.ask(None);
+        self.job.listens = false;
         self.job.ended = Some(job::now());
         self.job.exit = Some(code);
         self.save();
@@ -168,8 +376,11 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
             ..Job::default()
         },
         lines: Default::default(),
-        since_answer: Vec::new(),
-        interactive,
+        screen: None,
+        keyboard: None,
+        asked: None,
+        answered: false,
+        sending: None,
         dirty: true,
         saved: Instant::now(),
         heard: Instant::now(),
@@ -179,14 +390,26 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
     let writing = Arc::new(AtomicUsize::new(0));
     let by = tx.clone();
     thread::spawn(move || by.send(Event::By(procs::who_started_this())));
+    let mut door = None;
     let raw = if interactive {
-        in_terminal(&mut rec.job, tx, &writing)?
+        let (raw, keyboard) = in_terminal(&mut rec.job, tx.clone(), &writing)?;
+        let (cols, rows) = window();
+        rec.screen = Some(vt100::Parser::new(some(rows), some(cols), 0));
+        rec.keyboard = keyboard;
+        if job::make_dir().is_ok() {
+            door = question::listen(&rec.job.id, move |a| {
+                let _ = tx.send(Event::Answer(a));
+            });
+        }
+        rec.job.listens = door.is_some() && rec.keyboard.is_some();
+        Some(raw)
     } else {
         in_pipes(&mut rec.job, tx, &writing)?;
         None
     };
     rec.save();
     let code = watch(&mut rec, &rx, &writing);
+    drop(door);
     rec.finish(code);
     drop(raw);
     Ok(code)
@@ -200,6 +423,10 @@ fn watch(rec: &mut Recorder, rx: &Receiver<Event>, writing: &AtomicUsize) -> i32
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(Event::Output(stream, data)) => rec.output(stream, &data),
             Ok(Event::Answered) => rec.answered(),
+            Ok(Event::Size(rows, cols)) => {
+                rec.on_screen(|s| s.screen_mut().set_size(some(rows), some(cols)));
+            }
+            Ok(Event::Answer((a, reply))) => rec.answer(a, reply),
             Ok(Event::By(name)) => {
                 rec.job.by = name;
                 rec.dirty = true;
@@ -219,13 +446,23 @@ fn start_error(name: &str, e: impl std::fmt::Display) -> String {
     format!("cannot start {name}: {e}")
 }
 
+fn some(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+}
+
+/// The columns and rows of the window.
+fn window() -> (u16, u16) {
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    (cols.max(2), rows.max(2))
+}
+
 fn in_terminal(
     job: &mut Job,
     tx: Sender<Event>,
     writing: &Arc<AtomicUsize>,
-) -> Result<Option<RawMode>, String> {
+) -> Result<(RawMode, Option<Keyboard>), String> {
     let size = || {
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (cols, rows) = window();
         PtySize {
             rows,
             cols,
@@ -259,17 +496,30 @@ fn in_terminal(
         .master
         .try_clone_reader()
         .map_err(|e| start_error(&name, e))?;
-    let mut writer = pty
+    let writer = pty
         .master
         .take_writer()
         .map_err(|e| start_error(&name, e))?;
+    let writer = Arc::new(Mutex::new(writer));
+    let keyboard = pty.master.as_raw_fd().and_then(|fd| {
+        // SAFETY: a new descriptor of our own, checked before it is used.
+        let own = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        (own >= 0).then(|| Keyboard {
+            writer: writer.clone(),
+            // SAFETY: nothing else owns it.
+            terminal: unsafe { OwnedFd::from_raw_fd(own) },
+        })
+    });
     let raw = RawMode::new().map_err(|e| start_error(&name, e))?;
 
     let master = pty.master;
+    let resized = tx.clone();
     thread::spawn(move || {
         for s in signals.forever() {
             if s == signal::SIGWINCH {
                 let _ = master.resize(size());
+                let (cols, rows) = window();
+                let _ = resized.send(Event::Size(rows, cols));
             } else {
                 send(pid, s);
             }
@@ -281,13 +531,11 @@ fn in_terminal(
     thread::spawn(move || {
         let mut buf = [0; 4096];
         while let Ok(n @ 1..) = io::stdin().read(&mut buf) {
-            if writer
-                .write_all(&buf[..n])
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
+            let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            if w.write_all(&buf[..n]).and_then(|()| w.flush()).is_err() {
                 break;
             }
+            drop(w);
             if buf[..n].contains(&b'\r') {
                 let _ = typed.send(Event::Answered);
             }
@@ -296,7 +544,7 @@ fn in_terminal(
     thread::spawn(move || {
         let _ = tx.send(Event::Exit(wait_for(pid)));
     });
-    Ok(Some(raw))
+    Ok((raw, keyboard))
 }
 
 fn in_pipes(job: &mut Job, tx: Sender<Event>, writing: &Arc<AtomicUsize>) -> Result<(), String> {
