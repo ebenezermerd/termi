@@ -176,6 +176,11 @@ fn results(j: &Job) -> Option<&Report> {
     (r.bad > 0 || !j.failed()).then_some(r)
 }
 
+/// The share that is done, when it is known.
+pub fn share(i: &Item) -> Option<f64> {
+    progress(i).map(Progress::share)
+}
+
 /// The drawings that make sense for an item. The first is the default.
 pub fn views(i: &Item) -> Vec<Form> {
     use Form::*;

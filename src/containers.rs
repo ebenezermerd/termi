@@ -22,6 +22,7 @@ use std::{
 
 const PROJECT: &str = "com.docker.compose.project";
 const FOLDER: &str = "com.docker.compose.project.working_dir";
+const NEEDS: &str = "com.docker.compose.depends_on";
 const SERVICE: &str = "com.docker.compose.service";
 /// A container that failed longer ago than this is old news.
 const RECENT: u64 = 3600;
@@ -46,6 +47,9 @@ pub struct Container {
     pub image: String,
     pub kind: Kind,
     pub project: Option<String>,
+    /// Its name within the project, and the ones it needs before it starts.
+    pub service: Option<String>,
+    pub needs: Vec<String>,
     pub folder: Option<PathBuf>,
     pub ports: BTreeSet<Port>,
     pub condition: Condition,
@@ -211,6 +215,12 @@ fn describe(l: Listed) -> Option<Container> {
         name,
         image: l.image,
         project,
+        service: label(SERVICE),
+        needs: label(NEEDS).map_or_else(Vec::new, |n| {
+            // Each one looks like "db:service_started:false".
+            let name = |s: &str| s.split(':').next().unwrap_or(s).to_string();
+            n.split(',').map(name).collect()
+        }),
         folder: label(FOLDER).map(PathBuf::from).filter(|p| p.is_dir()),
         ports: l
             .ports
@@ -557,7 +567,7 @@ pub mod tests {
             "State":"{state}","Status":"{status}",
             "Ports":[{{"IP":"127.0.0.1","PrivatePort":5432,"PublicPort":5442,"Type":"tcp"}},
             {{"PrivatePort":9000,"Type":"tcp"}}],
-            "Labels":{{"{PROJECT}":"shop","{SERVICE}":"db","{FOLDER}":"/no/such/folder"}}}}"#
+            "Labels":{{"{PROJECT}":"shop","{SERVICE}":"db","{NEEDS}":"cache:service_started:false,mail:service_healthy:true","{FOLDER}":"/no/such/folder"}}}}"#
         );
         describe(serde_json::from_str(&text).unwrap())
     }
