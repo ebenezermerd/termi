@@ -1,7 +1,7 @@
 //! The screen: a grid of everything that runs, and a close view of one thing.
 
 use crate::{
-    config::{Config, Questions},
+    config::{Config, Questions, Start},
     containers::{Container, Watcher},
     forms::{self, Form},
     grid::Grid,
@@ -41,7 +41,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod board;
 mod many;
+mod preview;
+
+pub use preview::preview;
 
 const FRAME: Duration = Duration::from_millis(110);
 const HISTORY: usize = 240;
@@ -53,6 +57,9 @@ const GAP: u16 = 1;
 enum Do {
     Home,
     Map,
+    Board,
+    /// Puts the open program on the board, or takes it off.
+    Pin,
     Filter(usize),
     Group(String),
     /// Shows what belongs together with the open item.
@@ -125,6 +132,9 @@ pub struct App {
     welcome: bool,
     /// Containers that were stopped from here and can be started again.
     undo: Vec<Container>,
+    board: bool,
+    /// The drawing for the card that is being drawn, when its place on the board has its own.
+    shape: Option<Form>,
 }
 
 impl App {
@@ -163,10 +173,37 @@ impl App {
             links: many::Links::default(),
             welcome: false,
             undo: Vec::new(),
+            board: false,
+            shape: None,
         }
     }
 
-    pub fn update(&mut self, items: Vec<Item>) {
+    fn home(&mut self) {
+        self.focus = false;
+        self.family = false;
+        self.map.on = false;
+        self.board = false;
+        self.confirm = None;
+    }
+
+    /// Changes the settings here and in the file, where someone else may have changed others.
+    fn change(&mut self, how: impl Fn(&mut Config)) {
+        how(&mut self.config);
+        // A file that could not be read must not be written over.
+        if self.problem.is_some() {
+            return;
+        }
+        let saved = Config::load().and_then(|mut c| {
+            how(&mut c);
+            c.save().map_err(|e| e.to_string())
+        });
+        if let Err(e) = saved {
+            self.say(format!("This could not be saved: {e}"));
+        }
+    }
+
+    pub fn update(&mut self, mut items: Vec<Item>) {
+        items.retain(|i| i.wanted(&self.config.show));
         for i in &items {
             let h = self.history.entry(i.key.clone()).or_default();
             // The cube root keeps light work visible next to heavy work.
@@ -296,12 +333,9 @@ impl App {
 
     fn act(&mut self, what: Do) {
         match what {
-            Do::Home => {
-                self.focus = false;
-                self.family = false;
-                self.map.on = false;
-                self.confirm = None;
-            }
+            Do::Home => self.home(),
+            Do::Board => self.show_board(),
+            Do::Pin => self.pin(),
             Do::Map => self.show_map(),
             Do::Filter(n) => self.filter(n),
             Do::Group(name) => self.group(name),
@@ -315,7 +349,8 @@ impl App {
                     .parts()
                     .iter()
                     // Editors may hold unsaved work, and an AI tool is the user's own window.
-                    .filter(|i| i.running() && !matches!(i.kind, Kind::Assistant | Kind::Editor))
+                    .filter(|i| i.running() && !i.system)
+                    .filter(|i| !matches!(i.kind, Kind::Assistant | Kind::Editor))
                     .map(|i| i.key.clone())
                     .collect();
                 if let Some(key) = self.selected.clone().filter(|_| !all.is_empty()) {
@@ -333,23 +368,34 @@ impl App {
             Do::Show(form) => {
                 let Some(i) = self.current() else { return };
                 let (name, key) = (i.name.clone(), view::key(i));
-                if view::unknown(i) {
+                if self.board && self.current().is_some_and(|i| self.pinned(i)) {
+                    // On the board, each place has its own drawing.
+                    let tile = (name, i.project.clone());
+                    self.change(|c| {
+                        for t in &mut c.board.tiles {
+                            if t.program == tile.0 && (t.project.is_none() || t.project == tile.1) {
+                                t.view = Some(form);
+                            }
+                        }
+                    });
+                } else if view::unknown(i) {
                     self.say(format!("Learned. {name} opens like this from now on."));
-                    self.config.taught.insert(name, form);
+                    self.change(|c| {
+                        c.taught.insert(name.clone(), form);
+                    });
                 } else {
-                    self.config.views.insert(key.into(), form);
-                }
-                // A file that could not be read must not be written over.
-                if self.problem.is_none() {
-                    if let Err(e) = self.config.save() {
-                        self.say(format!("The view could not be saved: {e}"));
-                    }
+                    self.change(|c| {
+                        c.views.insert(key.into(), form);
+                    });
                 }
             }
             Do::AskStop => {
                 let Some(i) = self.current() else { return };
                 if i.plan.is_some() {
                     return self.say("It is not running now. termi does not change its schedule.");
+                }
+                if i.system {
+                    return self.say("This is part of the system, so termi leaves it alone.");
                 }
                 if !i.running() {
                     return self.say("It has already ended.");
@@ -360,6 +406,10 @@ impl App {
                     key,
                     all: Vec::new(),
                 });
+                // Force always asks, because nothing can be saved first.
+                if !self.config.confirm && self.confirm.as_ref().is_some_and(|c| !c.force) {
+                    self.act(Do::Stop);
+                }
             }
             Do::Stop => {
                 let Some(c) = self.confirm.take() else { return };
@@ -439,13 +489,22 @@ impl App {
             }
             Do::Page(by) => self.page(by),
             Do::Search => {
-                self.confirm = None;
-                self.focus = false;
-                self.family = false;
-                self.map.on = false;
+                self.home();
                 self.typing = true;
             }
         }
+    }
+
+    fn form(&self, i: &Item) -> Form {
+        let own = self.shape.or_else(|| {
+            let tiles = &self.config.board.tiles;
+            let on = |t: &&crate::config::Tile| {
+                t.program == i.name && (t.project.is_none() || t.project == i.project)
+            };
+            tiles.iter().filter(|_| self.board).find(on)?.view
+        });
+        own.filter(|f| view::views(i).contains(f))
+            .unwrap_or_else(|| view::form(i, &self.config))
     }
 
     /// Whether it was asked to stop long enough ago and is still here.
@@ -564,6 +623,9 @@ impl App {
         if self.map.on && !self.focus {
             return self.map_key(k.code);
         }
+        if self.board && !self.focus {
+            return self.board_key(k.code);
+        }
         if self.focus && self.family {
             match k.code {
                 KeyCode::Left | KeyCode::Up => self.step_part(-1),
@@ -579,9 +641,11 @@ impl App {
         match (k.code, self.focus) {
             (KeyCode::Char('m'), _) => self.act(Do::Map),
             (KeyCode::Char('u'), false) => self.act(Do::StartAgain),
+            (KeyCode::Char('b'), _) => self.act(Do::Board),
+            (KeyCode::Char('p'), true) => self.act(Do::Pin),
             (KeyCode::Char('f'), true) => self.act(Do::Family),
             // From a card that was opened on the map, back to the map.
-            (KeyCode::Esc, true) if self.map.on => self.focus = false,
+            (KeyCode::Esc, true) if self.map.on || self.board => self.focus = false,
             (KeyCode::Esc | KeyCode::Char('a'), true) => self.act(Do::Home),
             (KeyCode::Esc, false) => self.search.clear(),
             (KeyCode::Left, _) => self.step(-1),
@@ -599,7 +663,7 @@ impl App {
             (KeyCode::Char('v'), true) => {
                 if let Some(i) = self.current() {
                     let all = view::views(i);
-                    let now = view::form(i, &self.config);
+                    let now = self.form(i);
                     let at = all.iter().position(|f| *f == now).unwrap_or(0);
                     self.act(Do::Show(all[(at + 1) % all.len()]));
                 }
@@ -671,6 +735,8 @@ impl App {
             }
         } else if self.map.on {
             self.draw_map(f, body);
+        } else if self.board {
+            self.draw_board(f, body);
         } else {
             self.everything(f, body);
         }
@@ -682,8 +748,9 @@ impl App {
         let now = job::now();
         put(f, r, 0, Span::from("termi").bold());
         let tabs = [
-            (7, " Everything ", Do::Home, !self.map.on),
+            (7, " Everything ", Do::Home, !self.map.on && !self.board),
             (20, " Map ", Do::Map, self.map.on),
+            (26, " My board ", Do::Board, self.board),
         ];
         for (x, name, what, on) in tabs {
             let style = match (on && !self.focus, t.plain) {
@@ -703,7 +770,7 @@ impl App {
         let count = self.items.iter().filter(|i| i.running()).count();
         let count = format!("{count} running");
         let mut end = r.width.saturating_sub(count.len() as u16);
-        if end > 27 {
+        if end > 37 {
             put(f, r, end, Span::from(count).fg(t.muted));
         }
         if let Some(first) = asks.first() {
@@ -714,13 +781,13 @@ impl App {
             let w = text.len() as u16;
             end = end.saturating_sub(w + 2);
             let open = Do::Open(first.key.clone());
-            if end > 27 {
+            if end > 37 {
                 put(f, r, end, Span::from(text).bg(t.accent).fg(t.ink));
                 self.hit(r, end, w, open);
             }
         }
-        if r.width >= 82 {
-            put(f, r, 28, Span::from("Find"));
+        if r.width >= 92 {
+            put(f, r, 38, Span::from("Find"));
             let hint = "name, port or project";
             let field = if self.search.is_empty() && !self.typing {
                 Span::from(format!(" {hint:<27}")).fg(t.muted)
@@ -728,10 +795,10 @@ impl App {
                 let cursor = if self.typing { "▏" } else { "" };
                 Span::from(format!(" {:<27}", format!("{}{cursor}", self.search)))
             };
-            put(f, r, 33, field.bg(t.card));
-            self.hit(r, 28, 33, Do::Search);
+            put(f, r, 43, field.bg(t.card));
+            self.hit(r, 38, 33, Do::Search);
         } else if self.typing || !self.search.is_empty() {
-            put(f, r, 26, Span::from(format!("/{}", self.search)));
+            put(f, r, 37, Span::from(format!("/{}", self.search)));
         }
     }
 
@@ -762,6 +829,10 @@ impl App {
         let (choices, typing) = self
             .asking()
             .map_or((0, false), |j| (j.choices.len().min(9), j.typing));
+        let pin = match self.current().is_some_and(|i| self.pinned(i)) {
+            true => "take off my board",
+            false => "put on my board",
+        };
         let numbers = format!("1 to {choices}");
         let keys: &[(&str, &str, Option<Do>)] = if self.words.is_some() {
             &[
@@ -795,6 +866,14 @@ impl App {
                 ("a", "everything", Some(Do::Home)),
                 ("q", "quit", None),
             ]
+        } else if self.board && !self.focus {
+            &[
+                ("arrows", "choose", None),
+                ("Enter", "open", None),
+                ("a", "everything", Some(Do::Home)),
+                ("m", "map", Some(Do::Map)),
+                ("q", "quit", None),
+            ]
         } else if self.map.on && !self.focus {
             &[
                 ("← →", "change what stands out", None),
@@ -820,6 +899,7 @@ impl App {
                     Some(Do::Folder),
                 ),
                 ("w", "open in browser", Some(Do::Browser)),
+                ("p", pin, Some(Do::Pin)),
                 ("q", "quit", None),
             ]
         } else {
@@ -828,6 +908,7 @@ impl App {
                 ("Enter", "open", None),
                 ("/", "find", Some(Do::Search)),
                 ("m", "map", Some(Do::Map)),
+                ("b", "my board", Some(Do::Board)),
                 ("u", "start again", Some(Do::StartAgain)),
                 ("n", "next page", Some(Do::Page(1))),
                 ("q", "quit", None),
@@ -1025,7 +1106,7 @@ impl App {
 
     /// Draws an item in its form and returns how to read it.
     fn picture(&mut self, f: &mut Frame, r: Rect, i: &Item, now: u64) -> String {
-        let form = view::form(i, &self.config);
+        let form = self.form(i);
         if form == Form::Log {
             if let Some(c) = &i.container {
                 self.reading.insert(c.id.clone());
@@ -1066,7 +1147,7 @@ impl App {
         // The results are the news, so nothing is drawn over them.
         let mood = view::mood(i, now).filter(|_| form != Form::Stars);
         if let Some(mut m) = mood {
-            if !self.config.movement {
+            if !self.config.movement || !self.config.celebrate {
                 if let forms::Mood::Done(_, age) = &mut m {
                     *age = 99.0;
                 }
@@ -1089,9 +1170,13 @@ impl App {
                     g.cell(x, y)
                 };
                 if c.ch != ' ' {
+                    let mut style = Style::new().fg(t.level(c.level));
+                    if t.bold {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
                     buf[(r.x + x as u16, r.y + y as u16)]
                         .set_char(c.ch)
-                        .set_fg(t.level(c.level));
+                        .set_style(style);
                 }
             }
         }
@@ -1181,7 +1266,7 @@ impl App {
             left.width - 6,
             left.height - 2 * pad,
         );
-        let form = view::form(&i, &self.config);
+        let form = self.form(&i);
         put(f, inner, 0, Span::from(view::caption(&i, form)).bold());
         let word = if self.stopping.contains_key(&i.key) {
             Span::from("Stopping").fg(t.muted)
@@ -1444,6 +1529,9 @@ fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut checked = Instant::now();
     app.docker = Watcher::start();
     app.welcome = first_time();
+    if app.config.start == Start::Board && !app.config.board.tiles.is_empty() {
+        app.show_board();
+    }
     let found = watch_processes(app.docker.clone());
     let mut seen = true;
     let mut last = Instant::now();
@@ -1660,6 +1748,76 @@ mod tests {
         let mut a = asking(&[], false, true);
         assert!(a.asking().is_none());
         assert!(text(&mut a, 132, 40).contains("never takes passwords"));
+    }
+
+    #[test]
+    fn the_board_keeps_programs_in_place() {
+        let mut a = app(6);
+        press(&mut a, KeyCode::Char('b'));
+        assert!(text(&mut a, 132, 42).contains("Your board is empty"));
+        for n in 0..5 {
+            a.act(Do::Home);
+            a.act(Do::Open(n.to_string()));
+            press(&mut a, KeyCode::Char('p'));
+        }
+        assert_eq!(a.config.board.tiles.len(), 4);
+        press(&mut a, KeyCode::Char('b'));
+        for (w, h) in [(24, 8), (60, 20), (132, 42)] {
+            text(&mut a, w, h);
+        }
+        assert_eq!(a.selected.as_deref(), Some("0"));
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.selected.as_deref(), Some("1"));
+        // A drawing chosen here belongs to this place only.
+        press(&mut a, KeyCode::Char('v'));
+        assert!(a.config.board.tiles[1].view.is_some() && a.config.views.is_empty());
+        // Anything else learns it for its kind, as always.
+        a.act(Do::Open("5".into()));
+        press(&mut a, KeyCode::Char('v'));
+        assert_eq!(a.config.views.len(), 1);
+        press(&mut a, KeyCode::Esc);
+        a.selected = Some("1".into());
+        for (code, to) in [
+            (KeyCode::Down, "3"),
+            (KeyCode::Down, "3"),
+            (KeyCode::Up, "1"),
+            (KeyCode::Up, "1"),
+        ] {
+            press(&mut a, code);
+            assert_eq!(a.selected.as_deref(), Some(to));
+        }
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('p'));
+        press(&mut a, KeyCode::Esc);
+        assert!(a.board && a.config.board.tiles.len() == 3);
+        let rest = a.items.split_off(2);
+        a.update(rest);
+        assert!(text(&mut a, 132, 42).contains("Not running now."));
+        press(&mut a, KeyCode::Char('/'));
+        assert!(a.typing && !a.board);
+        press(&mut a, KeyCode::Esc);
+        press(&mut a, KeyCode::Char('b'));
+        press(&mut a, KeyCode::Char('q'));
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn stopping_without_a_question_never_forces() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut system = sysinfo::System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let p = system.process(sysinfo::Pid::from_u32(child.id())).unwrap();
+        let mut a = app(1);
+        a.config.confirm = false;
+        a.items[0].members = vec![(child.id(), p.start_time())];
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('s'));
+        assert!(a.confirm.is_none() && !child.wait().unwrap().success());
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(9)).unwrap();
+        a.stopping.insert("0".into(), long_ago);
+        press(&mut a, KeyCode::Char('s'));
+        assert!(a.confirm.is_some_and(|c| c.force));
     }
 
     #[test]

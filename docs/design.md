@@ -42,7 +42,7 @@ Rust and Swift was chosen because termi redraws constantly and stays open all da
 * **`termi`** is the screen. It reads the process table, the jobs folder and the settings file.
 * **`termi run <command>`** starts a command, passes everything through unchanged and records its progress.
 * **The jobs folder** (`~/.local/state/termi/jobs`) holds one file for each job. Only the user can read it, because output can contain secrets.
-* **The settings file** (`~/.config/termi/config.toml`) is plain text. The Mac app edits this same file.
+* **The settings file** (`~/.config/termi/config.toml`) is plain text. The Mac app edits this same file. `termi set` changes one setting and keeps those it does not know.
 
 ## Drawing
 
@@ -51,6 +51,14 @@ Drawings are made of braille dots, two wide and four high in each character cell
 The accent means one of three things: it is happening now, it failed, or it needs you. It is violet unless changed. States are also shown by shape and word, never by colour alone.
 
 A job can earn a special drawing through what it prints: parts that move together, a measurement that repeats, a count of results, or a number that is waiting. The words must match a known shape, and a waiting count is dropped when it gets old. When a drawing has to squeeze many results into one star, a single bad one is still marked.
+
+## The board
+
+Up to four programs keep their own place, with their own drawing. A place belongs to a program by its name and project and not by its process number, so it survives a restart. When the program is not running, the place says so.
+
+## Messages
+
+Messages are off unless the user turns them on. `termi run` then tells the system when its job fails or asks something, once for each question. Stopping a job is not a failure.
 
 ## Answering a question
 
@@ -64,7 +72,7 @@ Many commands never say where they saved something. termi combines three hints: 
 
 ## Stopping a process
 
-termi asks first and names what will stop. It sends a polite stop signal, only to processes owned by the user, and only after checking that the process number still belongs to the same process.
+termi asks first and names what will stop. The user can turn that question off for a single program that stops politely. Forcing one, or stopping a whole family, always asks. It sends a polite stop signal, only to processes owned by the user, and only after checking that the process number still belongs to the same process.
 
 ## Order of work
 

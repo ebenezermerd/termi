@@ -19,6 +19,39 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 12] = [
+        Kind::Install,
+        Kind::Download,
+        Kind::Build,
+        Kind::Test,
+        Kind::Server,
+        Kind::Database,
+        Kind::Watcher,
+        Kind::Tunnel,
+        Kind::Script,
+        Kind::Assistant,
+        Kind::Editor,
+        Kind::Other,
+    ];
+
+    /// What a list of them is called.
+    pub fn many(self) -> &'static str {
+        match self {
+            Kind::Server => "Servers",
+            Kind::Database => "Databases",
+            Kind::Build => "Builds",
+            Kind::Install => "Installs",
+            Kind::Download => "Downloads",
+            Kind::Test => "Tests",
+            Kind::Watcher => "File watchers",
+            Kind::Tunnel => "Connections",
+            Kind::Assistant => "AI tools",
+            Kind::Editor => "Full screen programs",
+            Kind::Script => "Scripts",
+            Kind::Other => "Not recognised yet",
+        }
+    }
+
     /// The name used in the settings file.
     pub fn key(self) -> &'static str {
         match self {

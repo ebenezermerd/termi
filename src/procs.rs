@@ -1,7 +1,7 @@
 //! Finds what is running and folds each program and its helpers into one item.
 
 use crate::{
-    config::home,
+    config::{home, Show},
     containers::{Condition, Container},
     job::{self, Job},
     known::{self, Kind, SHELLS},
@@ -61,6 +61,8 @@ pub struct Item {
     pub container: Option<Container>,
     /// Set for what starts by itself later on.
     pub plan: Option<Plan>,
+    /// Whether it is a part of the operating system.
+    pub system: bool,
     /// Files that a download started without termi is writing.
     pub landed: Vec<Place>,
     /// Processor time of all its processes since they started, in milliseconds.
@@ -70,6 +72,13 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether the user wants to see things like this.
+    pub fn wanted(&self, show: &Show) -> bool {
+        (show.docker || self.container.is_none())
+            && (show.ended || self.job.as_ref().is_none_or(|j| j.ended.is_none()))
+            && (show.system || !self.system)
+    }
+
     pub fn running(&self) -> bool {
         !self.members.is_empty() || self.container.as_ref().is_some_and(Container::alive)
     }
@@ -276,6 +285,7 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 job: job.cloned(),
                 container: None,
                 plan: None,
+                system: false,
                 landed: Vec::new(),
                 work: members.iter().map(|p| p.work).sum(),
                 rival: None,
@@ -341,6 +351,7 @@ pub fn add_containers(items: &mut Vec<Item>, found: Vec<Container>, now: u64) {
         job: None,
         container: Some(c),
         plan: None,
+        system: false,
         landed: Vec::new(),
         work: 0,
         rival: None,
@@ -379,6 +390,7 @@ pub fn add_plans(items: &mut Vec<Item>, plans: Vec<Plan>, now: u64) {
             job: None,
             container: None,
             plan: Some(p),
+            system: false,
             landed: Vec::new(),
             work: 0,
             rival: None,
@@ -420,14 +432,69 @@ fn without_process(j: &Job) -> Item {
         job: Some(j.clone()),
         container: None,
         plan: None,
+        system: false,
         landed: Vec::new(),
         work: 0,
         rival: None,
     }
 }
 
+/// Parts of the system that use a port. They are only shown when the user wants them.
+fn system_parts(raw: &[Raw], items: &[Item]) -> Vec<Item> {
+    let own = |p: &Raw| {
+        let exe = p.exe.as_deref().unwrap_or(Path::new(""));
+        ["/System/", "/usr/libexec/", "/usr/sbin/", "/usr/lib/"]
+            .iter()
+            .any(|s| exe.starts_with(s))
+    };
+    let shown = |p: &Raw| items.iter().any(|i| i.members.iter().any(|m| m.0 == p.pid));
+    raw.iter()
+        .filter(|p| !p.ports.is_empty() && role(p) == Role::App && own(p) && !shown(p))
+        .map(|p| {
+            let name = p.exe.as_deref().and_then(Path::file_name);
+            let mut i = Item {
+                key: format!("{}-{}", p.pid, p.start),
+                pid: p.pid,
+                members: vec![(p.pid, p.start)],
+                name: name.unwrap_or_default().to_string_lossy().into_owned(),
+                kind: Kind::Server,
+                project: None,
+                root: None,
+                folder: None,
+                by: String::new(),
+                starter: None,
+                ports: p.ports.clone(),
+                cpu: p.cpu,
+                memory: p.memory,
+                start: p.start,
+                job: None,
+                container: None,
+                plan: None,
+                system: false,
+                landed: Vec::new(),
+                work: p.work,
+                rival: None,
+            };
+            part_of_system(&mut i);
+            i
+        })
+        .collect()
+}
+
+pub fn part_of_system(i: &mut Item) {
+    i.system = true;
+    i.by = if cfg!(target_os = "macos") {
+        "macOS".into()
+    } else {
+        "The system".into()
+    };
+}
+
 /// What needs the user comes first, background tools last.
 fn order(i: &Item) -> u8 {
+    if i.system {
+        return 9;
+    }
     if let Some(p) = &i.plan {
         return if p.trouble() { 2 } else { 8 };
     }
@@ -595,6 +662,7 @@ impl Scanner {
         }
         self.follow_downloads(&mut items);
         name_rivals(&mut items);
+        items.extend(system_parts(&raw, &items));
         items
     }
 
@@ -751,6 +819,21 @@ mod tests {
             .iter()
             .map(|i| (i.name.as_str(), i.members.len()))
             .collect()
+    }
+
+    #[test]
+    fn only_parts_of_the_system_with_a_port_count() {
+        let mut a = raw(20, 1, "/usr/libexec/rapportd");
+        a.exe = Some("/usr/libexec/rapportd".into());
+        let mut b = a.clone();
+        b.pid = 21;
+        b.ports.insert(Port {
+            number: 7000,
+            open: true,
+        });
+        let parts = system_parts(&[a, b], &[]);
+        assert_eq!((parts.len(), parts[0].name.as_str()), (1, "rapportd"));
+        assert!(!parts[0].wanted(&Show::default()));
     }
 
     #[test]

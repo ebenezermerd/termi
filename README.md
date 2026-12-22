@@ -37,9 +37,11 @@ The command behaves as it always does. termi passes its output, your typing and 
 | Arrows, Enter or a click | Choose and open |
 | `/` | Find by name, port or project |
 | `m` | Show the map of all programs |
+| `b` | Show your board |
+| `p` | Put it on your board, or take it off |
 | `f` | Show what belongs together with it |
 | `v` | Change the drawing. termi remembers it for that kind of process |
-| `s` | Stop it. termi always asks first |
+| `s` | Stop it. termi asks first, unless you turned that off |
 | `1` to `9` | Answer a question it asks. `Enter` lets you type an answer, `d` leaves its default |
 | `o` | Show the file it saved, or open its folder |
 | `w` | Open its address in the browser |
@@ -79,6 +81,10 @@ Connections inside Docker cannot be seen, so there termi shows what the project 
 
 A terminal without dots or colour gets a plain list.
 
+### Your own board
+
+Open a program and press `p` to put it on your **board**. Up to four fit, and each keeps its place, also after a restart of the program. `v` changes the drawing in that place only. With `start = "board"`, termi opens there.
+
 ### Jobs that start by themselves
 
 termi reads your `crontab`, the launchd agents in `~/Library/LaunchAgents` on a Mac and your systemd timers on Linux, and shows when each one runs next. It never changes a schedule.
@@ -110,9 +116,27 @@ Nothing leaves your computer. Records of jobs hold their recent output, stay in 
 ```toml
 accent = "violet"      # violet, ember, amber, rose, ice or lime
 background = "black"   # black or paper
-dots = "braille"       # braille, or plain for older terminals
+dots = "braille"       # braille, bold to read it from far away, or plain for older terminals
 questions = "colour"    # colour fills the window when something asks you, calm does not
 movement = true        # false holds every drawing still
+celebrate = true       # the dots burst when a job is done
+confirm = true         # false stops a program at once. Forcing one always asks
+notify = false         # true sends a system message when a job from `termi run` fails or asks
+start = "everything"   # everything or board
+
+[show]
+docker = true          # Docker containers
+ended = true           # jobs that finished or failed
+system = false         # parts of the system that use a port
+
+[board]
+layout = "four"        # one, side, stacked or four
+```
+
+`termi set` changes one of them from a script or the command line:
+
+```bash
+termi set show docker false
 ```
 
 termi also respects `NO_COLOR`.

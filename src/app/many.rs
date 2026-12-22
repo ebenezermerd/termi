@@ -75,8 +75,8 @@ fn plural(n: usize, word: &str) -> String {
 
 impl App {
     pub(super) fn show_map(&mut self) {
+        self.home();
         self.map.on = true;
-        self.confirm = None;
         self.focus = false;
         self.family = false;
         self.search.clear();
@@ -109,6 +109,7 @@ impl App {
             }
             KeyCode::Esc if self.map.group.is_some() => self.map.group = None,
             KeyCode::Esc | KeyCode::Char('m' | 'a') => self.act(Do::Home),
+            KeyCode::Char('b') => self.act(Do::Board),
             _ => {}
         }
     }
