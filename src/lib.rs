@@ -1,5 +1,6 @@
 //! termi shows running processes as drawings in the terminal.
 
+pub mod app;
 pub mod config;
 pub mod forms;
 pub mod grid;
@@ -8,4 +9,5 @@ pub mod known;
 pub mod procs;
 pub mod progress;
 pub mod run;
+pub mod theme;
 pub mod view;

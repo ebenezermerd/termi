@@ -49,7 +49,7 @@ impl Form {
             Form::Loop => "no end in sight",
             Form::Wave => "how busy, over time",
             Form::Pulse => "a spike when it works",
-            Form::Tape => "when it prints",
+            Form::Tape => "a face, and how busy",
             Form::Number => "readable from afar",
             Form::Log => "the latest output",
         }
@@ -414,7 +414,7 @@ fn layers(g: &mut Grid, x: &Facts, f: f64) -> String {
         let here = i + 1 == now && !x.finished;
         let level = if here {
             ACCENT
-        } else if i + 1 <= now || x.finished {
+        } else if i < now || x.finished {
             DOT
         } else {
             FAINT
@@ -627,6 +627,18 @@ pub enum Mood {
     Failed,
     /// It finished. Holds the time it took and how many frames ago that was.
     Done(String, f64),
+}
+
+impl Mood {
+    /// How to read the drawing once the mood is on it.
+    pub fn note(&self) -> &'static str {
+        match self {
+            Mood::Asks => "It stands still until you answer.",
+            Mood::Quiet(_) => "The number is how long it has been silent.",
+            Mood::Failed => "It broke off here. Its last lines are under Log.",
+            Mood::Done(..) => "Finished. The number is how long it took.",
+        }
+    }
 }
 
 pub fn apply(mood: &Mood, g: &mut Grid, f: f64) {
