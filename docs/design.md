@@ -1,0 +1,60 @@
+# termi design
+
+## Why
+
+A terminal can run a dozen things at once and show them only as text. Servers get forgotten, downloads started by an AI tool land in unknown folders, and finding out what is going on means remembering commands. termi shows every running job as a drawing a person can read at a glance.
+
+## Goals
+
+1. Show what is running, which project it belongs to, who started it and where its files are, without typing a command.
+2. Pick a fitting drawing for each kind of process, and let the user swap it with one key.
+3. Stay light enough to leave open all day.
+4. Never guess. If a total is unknown, the drawing says so.
+
+## Not goals
+
+* Replacing a process monitor for the whole system.
+* Sending anything over the network. termi has no telemetry.
+* Managing services in production.
+
+## What termi can and cannot see
+
+| Started with `termi run` | Already running |
+|---|---|
+| Output, progress, steps, questions, exit code, how long it took | CPU, memory, folder, ports, parent process, how long it has run |
+
+An operating system does not let one program read the past output of another. That is why progress is only shown for jobs started with `termi run`.
+
+## Approaches considered
+
+| | Gives | Costs |
+|---|---|---|
+| **Rust for the terminal, Swift for the Mac app (chosen)** | One small binary, no garbage collector, native Mac settings | Slower to write |
+| Go for the terminal, Swift for the Mac app | One binary, quicker to write | More memory, harder access to Mac process details |
+| TypeScript for both | Most contributors, one language | Needs a runtime, heaviest to leave running |
+
+Rust and Swift was chosen because termi redraws constantly and stays open all day.
+
+## Parts
+
+* **`termi`** is the screen. It reads the process table, the jobs folder and the settings file.
+* **`termi run <command>`** starts a command, passes everything through unchanged and records its progress.
+* **The jobs folder** (`~/.local/state/termi/jobs`) holds one file for each job. Only the user can read it, because output can contain secrets.
+* **The settings file** (`~/.config/termi/config.toml`) is plain text. The Mac app edits this same file.
+
+## Drawing
+
+Drawings are made of braille dots, two wide and four high in each character cell. Each dot has one of four levels: background, quiet, normal and accent. A cell has one colour, so the highest level in it wins.
+
+The accent means one of three things: it is happening now, it failed, or it needs you. It is violet unless changed. States are also shown by shape and word, never by colour alone.
+
+## Stopping a process
+
+termi asks first and names what will stop. It sends a polite stop signal, only to processes owned by the user, and only after checking that the process number still belongs to the same process.
+
+## Order of work
+
+1. The terminal screen with real processes, `termi run`, and the core drawings.
+2. Answering a question from inside termi, showing where finished files landed, and a first run screen.
+3. The remaining drawings and states, families of processes, and the star map for hundreds of processes.
+4. The Mac app for settings.
