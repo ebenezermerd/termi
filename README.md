@@ -47,10 +47,10 @@ The command behaves as it always does. termi passes its output, your typing and 
 
 * **Started with `termi run`:** output, progress, questions, errors and how long it took.
 * **Already running:** CPU, memory, folder, ports, who started it and for how long.
+* **Docker containers:** CPU, memory, ports, health, output, and whether one keeps restarting. Tested with OrbStack. Docker Desktop, Colima and Podman offer the same socket and should work too.
 
-Programs inside Docker containers do not show up yet.
 
-No program can read what another one printed earlier, so progress needs `termi run`. When a job gives no total, the drawing says so and does not guess.
+Outside containers, no program can read what another one printed earlier, so progress needs `termi run`. When a job gives no total, the drawing says so and does not guess.
 
 Nothing leaves your computer. Records of jobs hold their recent output, stay in `~/.local/state/termi`, can be read only by you, and are removed after a day, the next time you use `termi run`.
 
