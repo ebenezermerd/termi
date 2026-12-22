@@ -100,19 +100,32 @@ impl Job {
         fs::rename(next, self.path())
     }
 
-    /// The port it could not get. When it did not say, its own command may.
+    /// The port it could not get, as it said itself or as its command names it.
     pub fn wanted_port(&self) -> Option<u16> {
         match self.signs.taken? {
             0 => {
-                let named = |a: &String| {
-                    let end = a.rsplit(['=', ':']).next().unwrap_or(a);
-                    let digits = end.trim_start_matches("-p");
-                    digits.parse().ok().filter(|p| *p >= 80)
-                };
-                self.command.iter().skip(1).find_map(named)
+                let args = &self.command;
+                args.iter().enumerate().find_map(|(n, a)| {
+                    let named = match a.as_str() {
+                        "-p" | "--port" => args.get(n + 1)?.as_str(),
+                        a => a
+                            .strip_prefix("--port=")
+                            .or_else(|| a.strip_prefix("-p"))
+                            .or_else(|| a.rsplit_once(':').map(|p| p.1))?,
+                    };
+                    named.parse().ok()
+                })
             }
             p => Some(p),
         }
+    }
+
+    /// Numbers in its command that might be the port. Only proof elsewhere makes them one.
+    pub fn numbers(&self) -> Vec<u16> {
+        if self.signs.taken != Some(0) {
+            return Vec::new();
+        }
+        self.command.iter().filter_map(|a| a.parse().ok()).collect()
     }
 
     pub fn failed(&self) -> bool {
