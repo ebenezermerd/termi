@@ -5,6 +5,7 @@ use crate::{
     containers::{Condition, OUT_OF_MEMORY},
     forms::{Facts, Form, Mood, Progress},
     known::Kind,
+    landed::Place,
     procs::Item,
 };
 use std::path::Path;
@@ -335,13 +336,48 @@ pub fn say(i: &Item, now: u64) -> String {
             took(j.ended.unwrap_or(now)),
             j.exit.unwrap_or(1)
         ),
-        State::Done => format!("{what} It finished in {}.", took(j.ended.unwrap_or(now))),
+        State::Done => format!(
+            "{what} It finished in {}.{}",
+            took(j.ended.unwrap_or(now)),
+            saved(places(i))
+        ),
         _ => match left(i, now) {
             Some(s) => format!("{what} About {} left at this pace.", long(s)),
             None if !i.ports.is_empty() => format!("{what} {}", reach(i)),
             None => what,
         },
     }
+}
+
+/// Where its files are, or are going.
+pub fn places(i: &Item) -> &[Place] {
+    i.job.as_ref().map_or(&i.landed, |j| &j.landed)
+}
+
+/// The folder that holds what was saved.
+pub fn place(p: &Place) -> &Path {
+    if p.size.is_none() {
+        return &p.path;
+    }
+    p.path.parent().unwrap_or(&p.path)
+}
+
+/// Says in one sentence what was saved and where.
+fn saved(all: &[Place]) -> String {
+    let Some(first) = all.first() else {
+        return String::new();
+    };
+    let folder = tidy_path(place(first));
+    let Some(bytes) = first.size else {
+        return format!(" Its files are in {folder}.");
+    };
+    let name = first.path.file_name().unwrap_or_default().to_string_lossy();
+    let more = match all.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let what = format!("{name}, {}{more}", size(bytes as f64));
+    format!(" It saved {what}, in {folder}.")
 }
 
 fn reach(i: &Item) -> String {
@@ -364,6 +400,11 @@ pub fn details(i: &Item, now: u64) -> Vec<(&'static str, String)> {
     let mut d = vec![("Started by", i.by.clone())];
     if let Some(f) = &i.folder {
         d.push(("Folder", tidy_path(f)));
+    }
+    if let Some(p) = places(i).first() {
+        let over = i.job.as_ref().is_some_and(|j| j.ended.is_some());
+        let word = if over { "Saved in" } else { "Saving to" };
+        d.push((word, tidy_path(place(p))));
     }
     if !i.ports.is_empty() {
         let mut ports: Vec<String> = i
@@ -426,6 +467,7 @@ pub mod tests {
             start: 100,
             job,
             container: None,
+            landed: Vec::new(),
         }
     }
 
@@ -441,6 +483,20 @@ pub mod tests {
             }),
             ..Job::default()
         }
+    }
+
+    #[test]
+    fn a_finished_download_says_where_it_is() {
+        let mut j = job(1.0);
+        j.ended = Some(148);
+        j.exit = Some(0);
+        j.landed = vec![Place {
+            path: home().join("models/m.gguf"),
+            size: Some(4_200_000_000),
+        }];
+        let i = item(Some(j));
+        assert!(say(&i, 200).ends_with("It saved m.gguf, 4.2 GB, in ~/models."));
+        assert!(details(&i, 200).contains(&("Saved in", "~/models".into())));
     }
 
     #[test]

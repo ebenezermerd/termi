@@ -175,3 +175,18 @@ fn only_the_owner_can_read_a_record() {
         0o700
     );
 }
+
+#[test]
+fn a_script_that_says_nothing_still_shows_where_its_file_is() {
+    let place = Place::new("landed");
+    let out = place.0.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let out = out.canonicalize().unwrap();
+    let script = "cd \"$1\"; exec 3>m.part; head -c 900000 /dev/zero >&3; sleep 1; exec 3>&-; mv m.part m.gguf";
+    let mut c = place.command(&["sh", "-c", script, "sh", out.to_str().unwrap()]);
+    assert!(c.status().unwrap().success());
+    let landed = place.job().landed;
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert_eq!(landed[0].path, out.join("m.gguf"));
+    assert_eq!(landed[0].size, Some(900_000));
+}
