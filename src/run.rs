@@ -10,7 +10,11 @@ use signal_hook::{consts::signal, iterator::Signals};
 use std::{
     io::{self, IsTerminal, Read, Write},
     process::{Command, Stdio},
-    sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -149,7 +153,10 @@ impl Drop for RawMode {
 pub fn run(command: Vec<String>) -> Result<i32, String> {
     job::tidy();
     let folder = std::env::current_dir().map_err(|e| format!("cannot read this folder: {e}"))?;
-    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let interactive = io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        // A terminal has one stream, so errors sent to a file need the other way.
+        && io::stderr().is_terminal();
     let mut rec = Recorder {
         job: Job {
             id: format!("{}-{}", job::now(), std::process::id()),
@@ -168,22 +175,24 @@ pub fn run(command: Vec<String>) -> Result<i32, String> {
         heard: Instant::now(),
     };
     let (tx, rx) = channel();
+    // How many copies are waiting for a slow reader.
+    let writing = Arc::new(AtomicUsize::new(0));
     let by = tx.clone();
     thread::spawn(move || by.send(Event::By(procs::who_started_this())));
     let raw = if interactive {
-        in_terminal(&mut rec.job, tx)?
+        in_terminal(&mut rec.job, tx, &writing)?
     } else {
-        in_pipes(&mut rec.job, tx)?;
+        in_pipes(&mut rec.job, tx, &writing)?;
         None
     };
     rec.save();
-    let code = watch(&mut rec, &rx);
+    let code = watch(&mut rec, &rx, &writing);
     rec.finish(code);
     drop(raw);
     Ok(code)
 }
 
-fn watch(rec: &mut Recorder, rx: &Receiver<Event>) -> i32 {
+fn watch(rec: &mut Recorder, rx: &Receiver<Event>, writing: &AtomicUsize) -> i32 {
     let mut code = None;
     loop {
         // Once the command has ended, keep reading only while output still arrives.
@@ -196,7 +205,8 @@ fn watch(rec: &mut Recorder, rx: &Receiver<Event>) -> i32 {
                 rec.dirty = true;
             }
             Ok(Event::Exit(c)) => code = Some(c),
-            Err(RecvTimeoutError::Timeout) if code.is_none() => {}
+            Err(RecvTimeoutError::Timeout)
+                if code.is_none() || writing.load(Ordering::SeqCst) > 0 => {}
             Err(_) => return code.unwrap_or(1),
         }
         if code.is_none() {
@@ -209,7 +219,11 @@ fn start_error(name: &str, e: impl std::fmt::Display) -> String {
     format!("cannot start {name}: {e}")
 }
 
-fn in_terminal(job: &mut Job, tx: Sender<Event>) -> Result<Option<RawMode>, String> {
+fn in_terminal(
+    job: &mut Job,
+    tx: Sender<Event>,
+    writing: &Arc<AtomicUsize>,
+) -> Result<Option<RawMode>, String> {
     let size = || {
         let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
         PtySize {
@@ -234,7 +248,7 @@ fn in_terminal(job: &mut Job, tx: Sender<Event>) -> Result<Option<RawMode>, Stri
     let mut cmd = CommandBuilder::new(&name);
     cmd.args(&job.command[1..]);
     cmd.cwd(&job.folder);
-    let mut child = pty
+    let child = pty
         .slave
         .spawn_command(cmd)
         .map_err(|e| start_error(&name, e))?;
@@ -262,7 +276,7 @@ fn in_terminal(job: &mut Job, tx: Sender<Event>) -> Result<Option<RawMode>, Stri
         }
     });
 
-    copy(reader, io::stdout(), 0, tx.clone());
+    copy(reader, io::stdout(), 0, tx.clone(), writing.clone());
     let typed = tx.clone();
     thread::spawn(move || {
         let mut buf = [0; 4096];
@@ -280,19 +294,12 @@ fn in_terminal(job: &mut Job, tx: Sender<Event>) -> Result<Option<RawMode>, Stri
         }
     });
     thread::spawn(move || {
-        let code = child.wait().map_or(1, |s| {
-            if s.signal().is_some() {
-                130
-            } else {
-                s.exit_code() as i32
-            }
-        });
-        let _ = tx.send(Event::Exit(code));
+        let _ = tx.send(Event::Exit(wait_for(pid)));
     });
     Ok(Some(raw))
 }
 
-fn in_pipes(job: &mut Job, tx: Sender<Event>) -> Result<(), String> {
+fn in_pipes(job: &mut Job, tx: Sender<Event>, writing: &Arc<AtomicUsize>) -> Result<(), String> {
     use std::os::unix::process::ExitStatusExt;
     let name = job.command[0].clone();
     // Listen before starting, so that an early stop still reaches the command.
@@ -315,10 +322,10 @@ fn in_pipes(job: &mut Job, tx: Sender<Event>) -> Result<(), String> {
         }
     });
     if let Some(out) = child.stdout.take() {
-        copy(out, io::stdout(), 0, tx.clone());
+        copy(out, io::stdout(), 0, tx.clone(), writing.clone());
     }
     if let Some(err) = child.stderr.take() {
-        copy(err, io::stderr(), 1, tx.clone());
+        copy(err, io::stderr(), 1, tx.clone(), writing.clone());
     }
     thread::spawn(move || {
         let code = child.wait().map_or(1, |s| {
@@ -327,6 +334,24 @@ fn in_pipes(job: &mut Job, tx: Sender<Event>) -> Result<(), String> {
         let _ = tx.send(Event::Exit(code));
     });
     Ok(())
+}
+
+/// Waits for the command. One ended by a signal gives 128 and the signal, as in a shell.
+fn wait_for(pid: i32) -> i32 {
+    let mut status = 0;
+    loop {
+        // SAFETY: status outlives the call, and pid is a child nobody else waits for.
+        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+            return if libc::WIFSIGNALED(status) {
+                128 + libc::WTERMSIG(status)
+            } else {
+                libc::WEXITSTATUS(status)
+            };
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return 1;
+        }
+    }
 }
 
 fn send(pid: i32, signal: i32) {
@@ -342,6 +367,7 @@ fn copy(
     mut to: impl Write + Send + 'static,
     stream: usize,
     tx: Sender<Event>,
+    writing: Arc<AtomicUsize>,
 ) {
     thread::spawn(move || {
         let mut buf = [0; 16384];
@@ -353,10 +379,13 @@ fn copy(
                 Err(_) => break,
             };
             // When the reader goes away, as with `head`, closing our end tells the command.
-            if to.write_all(&buf[..n]).and_then(|()| to.flush()).is_err() {
+            writing.fetch_add(1, Ordering::SeqCst);
+            let sent = to.write_all(&buf[..n]).and_then(|()| to.flush());
+            let _ = tx.send(Event::Output(stream, buf[..n].to_vec()));
+            writing.fetch_sub(1, Ordering::SeqCst);
+            if sent.is_err() {
                 break;
             }
-            let _ = tx.send(Event::Output(stream, buf[..n].to_vec()));
         }
     });
 }
