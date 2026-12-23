@@ -7,6 +7,7 @@ use crate::{
     job::{self, Job},
     known::{self, Kind, SHELLS},
     landed::{Place, Trail},
+    notes,
     plans::Plan,
 };
 use std::{
@@ -70,6 +71,8 @@ pub struct Item {
     pub work: u64,
     /// The port this one could not get, and the program that has it.
     pub rival: Option<(u16, String)>,
+    /// What it is for, in the words of the AI tool that started it.
+    pub purpose: Option<String>,
 }
 
 impl Item {
@@ -290,6 +293,7 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 landed: Vec::new(),
                 work: members.iter().map(|p| p.work).sum(),
                 rival: None,
+                purpose: None,
             })
         })
         .collect();
@@ -358,6 +362,7 @@ pub fn add_containers(items: &mut Vec<Item>, found: Vec<Container>, now: u64) {
         landed: Vec::new(),
         work: 0,
         rival: None,
+        purpose: None,
     }));
     sort(items);
 }
@@ -397,6 +402,7 @@ pub fn add_plans(items: &mut Vec<Item>, plans: Vec<Plan>, now: u64) {
             landed: Vec::new(),
             work: 0,
             rival: None,
+            purpose: None,
         }
     }));
     sort(items);
@@ -466,6 +472,7 @@ fn without_process(j: &Job) -> Item {
         landed: Vec::new(),
         work: 0,
         rival: None,
+        purpose: Some(j.purpose.clone()).filter(|p| !p.is_empty()),
     }
 }
 
@@ -522,6 +529,7 @@ fn system_parts(raw: &[Raw], items: &[Item]) -> Vec<Item> {
                 landed: Vec::new(),
                 work: p.work,
                 rival: None,
+                purpose: None,
             };
             part_of_system(&mut i);
             i
@@ -616,6 +624,30 @@ fn timer(above: &[String], first_session: bool, service: bool) -> Option<&'stati
         Some("systemd") if service => Some("systemd"),
         _ => None,
     }
+}
+
+/// The processes above this one, the nearest first.
+pub fn above() -> Vec<u32> {
+    let mut system = System::new();
+    let mut at = Pid::from_u32(std::process::id());
+    let mut all = Vec::new();
+    while all.len() < 8 {
+        let (one, what) = ([at], ProcessRefreshKind::nothing());
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&one), true, what);
+        let Some(p) = system.process(at).and_then(|p| p.parent()) else {
+            break;
+        };
+        all.push(p.as_u32());
+        at = p;
+    }
+    all
+}
+
+/// All processes of the user.
+pub fn running() -> Vec<Raw> {
+    let mut scanner = Scanner::default();
+    scanner.refresh();
+    scanner.raw()
 }
 
 /// Names whoever started this copy of termi, such as "Claude Code".
@@ -721,6 +753,14 @@ impl Scanner {
                     .clone();
                 let name = i.root.as_ref().and_then(|r| r.file_name());
                 i.project = name.map(|n| n.to_string_lossy().into_owned());
+            }
+        }
+        let notes = notes::all();
+        if !notes.is_empty() {
+            let by_pid: HashMap<u32, &Raw> = raw.iter().map(|p| (p.pid, p)).collect();
+            for i in items.iter_mut().filter(|i| i.purpose.is_none()) {
+                let tool = i.starter.filter(|_| !i.members.is_empty());
+                i.purpose = tool.and_then(|t| notes::about(&notes, &by_pid, i.pid, t));
             }
         }
         self.follow_downloads(&mut items);

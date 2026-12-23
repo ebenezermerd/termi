@@ -54,6 +54,7 @@ fn made_up(name: &str, project: &str, kind: Kind, seed: u32) -> Item {
         landed: Vec::new(),
         work: 4_000_000,
         rival: None,
+        purpose: None,
     }
 }
 

@@ -10,6 +10,7 @@ pub mod job;
 pub mod known;
 pub mod landed;
 pub mod links;
+pub mod notes;
 pub mod notify;
 pub mod output;
 pub mod plans;

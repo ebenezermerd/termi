@@ -308,6 +308,9 @@ impl App {
                     || i.name.to_lowercase().contains(&q)
                     || i.by.to_lowercase().contains(&q)
                     || i.kind.words().to_lowercase().contains(&q)
+                    || i.purpose
+                        .as_ref()
+                        .is_some_and(|p| p.to_lowercase().contains(&q))
                     || i.project
                         .as_ref()
                         .is_some_and(|p| p.to_lowercase().contains(&q))
@@ -1076,6 +1079,10 @@ impl App {
                 .as_deref()
                 .map_or_else(|| "No project".into(), view::tidy_path)
         });
+        let group = match &i.purpose {
+            Some(p) => format!("{p}, {group}"),
+            None => group,
+        };
         let line = |y: u16| Rect::new(inner.x, inner.y + y, inner.width, 1);
         put(
             f,

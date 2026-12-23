@@ -64,6 +64,10 @@ pub struct Job {
     pub wrote: Vec<Wrote>,
     /// The start of its output was not seen.
     pub late: bool,
+    /// What it is for, in the words of the AI tool that ran it.
+    pub purpose: String,
+    /// An AI tool ran it in the background, and says that it ended but neither how nor when.
+    pub aside: bool,
 }
 
 pub fn now() -> u64 {
@@ -93,7 +97,8 @@ pub fn make_dir() -> io::Result<()> {
 /// Writes a file that only its owner may read, because output can hold secrets. A reader never sees
 /// half of it.
 pub fn write(path: &Path, text: &[u8]) -> io::Result<()> {
-    let next = path.with_extension("new");
+    // Two hooks of an AI tool can write the same record at once.
+    let next = path.with_extension(format!("{}.new", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -117,6 +122,13 @@ impl Job {
     pub fn save(&self) -> io::Result<()> {
         make_dir()?;
         write(&self.path(), &serde_json::to_vec(self)?)
+    }
+
+    /// Whether the plugin of the same tool has just told more about it.
+    pub fn told_already(&self, now: u64) -> bool {
+        let old = fs::read(self.path()).ok();
+        let old = old.and_then(|t| serde_json::from_slice::<Job>(&t).ok());
+        old.is_some_and(|o| !o.purpose.is_empty() && o.ended.is_some_and(|e| e + 5 >= now))
     }
 
     pub fn remove(&self) {
