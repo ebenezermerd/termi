@@ -90,6 +90,12 @@ termi asks first and names what will stop. The user can turn that question off f
 
 termi listens to the hooks of Claude Code that run after a command, and asks for them to run in the background. It does not wrap the commands of an AI tool in `termi run`: that would change what the user is asked to allow. The line is taken apart to find the download or install in it, and a line that needs a real shell to be understood is left alone. A result is only shown when the result of the whole line proves it.
 
+The plugin in `plugins/claude-code` also listens before a command runs. That is not proof that it will run, because the user may refuse. So a note never makes a card. It only adds words to a program that termi sees, when the shell above that program runs exactly the command of the note, below the same Claude Code.
+
+Claude Code has no hook for the end of a command in the background. It lists the ones that still run each time it stops to answer, so one that is no longer listed has ended. When a session closes, termi looks for itself which of them are gone.
+
+The hooks run in the background, print nothing and always succeed, also when termi is missing or too old to know them.
+
 ## Watching in the background
 
 A loop that the system starts at login looks at the running programs every five seconds. It keeps how busy each one was, without names or commands, and a record of each download and install that ended. It takes about one percent of one core.

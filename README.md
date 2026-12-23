@@ -104,6 +104,23 @@ It adds two entries under `hooks` in the settings of Claude Code, which then tel
 
 A command that Claude Code puts in the background is shown while it runs, but not after. When an install was one of several commands in a line, such as `npm install | tail`, termi says that it ended and not how it went.
 
+### The plugin for Claude Code
+
+The plugin tells termi more than `termi follow` does, and needs no other setting:
+
+```bash
+claude plugin marketplace add ebenezermerd/termi
+claude plugin install termi@termi
+```
+
+* **What a command is for:** the card says it in the words of Claude Code, such as "Run the tests". You can search for them too.
+* **How it ended:** whatever ran for ten seconds or longer leaves a card, not only downloads and installs. When the line does not prove the result, the card says "Ended".
+* **Commands in the background:** they leave a card as well. The card says that they ended, and not how it went or exactly when. One that runs on after its session has closed may leave no card.
+
+It only listens, like `termi follow`. A command that you refuse never gets a card. termi keeps the description of each command until the command or its session ends, or for a week when Claude Code was cut short, and of the command itself only a number that stands for it. A command in the background is kept as it is, without what looks like a password, until it has ended. The cards hold recent output and go like all others.
+
+Use either the plugin or `termi follow claude on`. When the plugin is on, `termi follow claude on` says so and changes nothing. `claude plugin uninstall termi@termi` removes the plugin.
+
 ### Watching while termi is closed
 
 termi normally looks only while it is open. To let it keep watching, turn this on:

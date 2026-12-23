@@ -35,7 +35,12 @@ fn main() -> ExitCode {
         ["run", "--", _, ..] => start(args[2..].to_vec()),
         ["run", first, ..] if first != "--" => start(args[1..].to_vec()),
         ["heard"] => {
-            heard::listen();
+            heard::listen(false);
+            ExitCode::SUCCESS
+        }
+        // The plugin for Claude Code says this.
+        ["heard", "all"] => {
+            heard::listen(true);
             ExitCode::SUCCESS
         }
         ["follow", "claude", how @ ("on" | "off")] => match heard::follow(how == "on") {

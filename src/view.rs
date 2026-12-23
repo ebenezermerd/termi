@@ -637,7 +637,11 @@ pub fn say(i: &Item, now: u64) -> String {
         .project
         .as_ref()
         .map_or_else(String::new, |p| format!(" in {p}"));
-    let what = format!("{}{place}.", i.kind.words());
+    let purpose = match &i.purpose {
+        Some(p) => format!(" {} says: “{p}”.", i.by),
+        None => String::new(),
+    };
+    let what = format!("{}{place}.{purpose}", i.kind.words());
     if let Some(c) = &i.container {
         let more = match c.condition {
             Condition::Running if i.ports.is_empty() => {
@@ -751,6 +755,11 @@ pub fn say(i: &Item, now: u64) -> String {
         ),
         State::Ended if j.watched => format!(
             "{what} It ran for about {}. termi only saw it from outside, so nothing says how it went.{}",
+            took(j.ended.unwrap_or(now)),
+            wrote(places(i))
+        ),
+        State::Ended if j.aside => format!(
+            "{what} It ran in the background for at most {}. It has ended, and nothing says how it went.{}",
             took(j.ended.unwrap_or(now)),
             wrote(places(i))
         ),
@@ -953,6 +962,7 @@ pub mod tests {
             landed: Vec::new(),
             work: 1000,
             rival: None,
+            purpose: None,
         }
     }
 

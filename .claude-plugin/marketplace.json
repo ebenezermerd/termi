@@ -1,0 +1,15 @@
+{
+  "name": "termi",
+  "description": "Plugins that let AI tools tell termi what they run.",
+  "owner": {
+    "name": "ebenezermerd",
+    "url": "https://github.com/ebenezermerd"
+  },
+  "plugins": [
+    {
+      "name": "termi",
+      "source": "./plugins/claude-code",
+      "description": "Tells termi what each command is for and when it has ended. It only listens."
+    }
+  ]
+}

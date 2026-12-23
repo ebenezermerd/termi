@@ -1,0 +1,16 @@
+{
+  "name": "termi",
+  "description": "Tells termi what each command is for and when it has ended. It only listens.",
+  "author": {
+    "name": "ebenezermerd",
+    "url": "https://github.com/ebenezermerd"
+  },
+  "homepage": "https://github.com/ebenezermerd/termi",
+  "repository": "https://github.com/ebenezermerd/termi",
+  "license": "MIT",
+  "keywords": [
+    "terminal",
+    "progress",
+    "processes"
+  ]
+}
