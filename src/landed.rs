@@ -518,7 +518,7 @@ fn written_by(pid: u32) -> Vec<Open> {
             let m = fs::metadata(&path).ok().filter(|m| m.is_file())?;
             let made = m.created().ok();
             let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            Some(Open {
+            (flags & 3 != 0).then_some(Open {
                 number: f.file_name().to_str()?.parse().ok()?,
                 file: Wrote {
                     path,
@@ -528,7 +528,6 @@ fn written_by(pid: u32) -> Vec<Open> {
                 made: made.map(|t| t.as_secs()),
                 changed: m.mtime().max(0) as u64,
             })
-            .filter(|_| flags & 3 != 0)
         })
         .collect()
 }
