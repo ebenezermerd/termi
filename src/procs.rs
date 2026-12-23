@@ -3,6 +3,7 @@
 use crate::{
     config::{home, Show},
     containers::{Condition, Container},
+    heard,
     job::{self, Job},
     known::{self, Kind, SHELLS},
     landed::{Place, Trail},
@@ -302,7 +303,9 @@ pub fn fold(raw: &[Raw], jobs: &[Job], now: u64) -> Vec<Item> {
                 .is_some_and(|w| roles[&w.pid] == Role::Own)
     };
     items.extend(jobs.iter().filter_map(|j| {
-        if closing(j) {
+        if known_better(j, jobs) {
+            None
+        } else if closing(j) {
             Some(without_process(j))
         } else {
             ended(j, now)
@@ -399,10 +402,37 @@ pub fn add_plans(items: &mut Vec<Item>, plans: Vec<Plan>, now: u64) {
     sort(items);
 }
 
-/// Finished jobs stay for half an hour, failed ones for two.
+/// Whether an AI tool told termi about the same download, and so knows more about it. What cannot be
+/// matched for sure is shown twice, because hiding one that is not the same would be worse.
+fn known_better(j: &Job, all: &[Job]) -> bool {
+    let what = |j: &Job| known::describe(&j.command, Some(&j.folder));
+    // The title that npm gives itself leaves its options out.
+    let subject = |j: &Job| {
+        let mut words = j.command.iter().rev();
+        words.find(|a| !a.starts_with('-')).cloned()
+    };
+    let end = |j: &Job| j.ended.unwrap_or(u64::MAX - 9);
+    j.watched
+        && all.iter().any(|o| {
+            heard::is_from(o)
+                && subject(o) == subject(j)
+                && o.folder == j.folder
+                && o.started <= end(j) + 2
+                && end(o) + 9 >= j.started
+                && what(o) == what(j)
+        })
+}
+
+/// Finished jobs stay for half an hour, failed ones for two. What was only seen in the background
+/// stays for a day, because the user was not there.
 fn ended(j: &Job, now: u64) -> Option<Item> {
     let ago = now.saturating_sub(j.ended?);
-    if ago > if j.failed() { 7200 } else { 1800 } {
+    let most = match () {
+        () if j.watched => job::KEEP_FOR,
+        () if j.failed() => 7200,
+        () => 1800,
+    };
+    if ago > most {
         return None;
     }
     Some(without_process(j))
@@ -618,6 +648,18 @@ pub fn who_started_this() -> String {
         .map_or_else(String::new, |p| started_by(p, &by_pid, &roles).0)
 }
 
+/// A download or install that runs without `termi run`.
+#[derive(Clone)]
+pub struct Fetch {
+    pub pid: u32,
+    pub start: u64,
+    pub command: Vec<String>,
+    pub kind: Kind,
+    pub folder: PathBuf,
+    pub by: String,
+    pub family: Vec<u32>,
+}
+
 /// Reads the process table. Keep one of these, because CPU use needs two readings.
 pub struct Scanner {
     system: System,
@@ -626,6 +668,8 @@ pub struct Scanner {
     projects: HashMap<PathBuf, Option<PathBuf>>,
     trails: HashMap<String, Trail>,
     round: u32,
+    /// Where the files are of downloads that were seen in the background.
+    found: HashMap<(String, Option<u64>), Vec<Place>>,
 }
 
 impl Default for Scanner {
@@ -638,6 +682,7 @@ impl Default for Scanner {
             projects: HashMap::new(),
             trails: HashMap::new(),
             round: 0,
+            found: HashMap::new(),
         }
     }
 }
@@ -679,6 +724,7 @@ impl Scanner {
             }
         }
         self.follow_downloads(&mut items);
+        self.find_watched(&mut items);
         name_rivals(&mut items);
         items.extend(system_parts(&raw, &items));
         items
@@ -700,6 +746,65 @@ impl Scanner {
             trail.watch(&pids);
             i.landed = trail.places();
         }
+    }
+
+    /// What was only seen in the background left notes. The files are looked for here, once.
+    fn find_watched(&mut self, items: &mut [Item]) {
+        let end = |i: &Item| i.job.as_ref().and_then(|j| j.ended);
+        self.found
+            .retain(|k, _| items.iter().any(|i| i.key == k.0 && end(i) == k.1));
+        for i in items {
+            // The same command again has the same name, but not the same end.
+            let (key, kind) = ((i.key.clone(), end(i)), i.kind);
+            let Some(j) = i.job.as_mut().filter(|j| j.watched) else {
+                continue;
+            };
+            let look = || {
+                let trail = Trail::new(&j.command, kind, &j.folder, j.started);
+                trail.again(&j.wrote).places()
+            };
+            j.landed = self.found.entry(key).or_insert_with(look).clone();
+        }
+    }
+
+    /// The same without a look at any folder, for watching in the background. The second part has
+    /// each download and install that termi did not start: its process, command and family.
+    pub fn glance(&mut self) -> (Vec<Item>, Vec<Fetch>) {
+        self.refresh();
+        // Once a minute is enough to tell a server from a script.
+        if self.round.is_multiple_of(12) {
+            self.read_ports();
+        }
+        self.round = self.round.wrapping_add(1);
+        let raw = self.raw();
+        let items = fold(&raw, &job::read_all(), job::now());
+        let fetches = items
+            .iter()
+            .filter(|i| i.job.is_none() && matches!(i.kind, Kind::Download | Kind::Install))
+            .filter_map(|i| {
+                let mut all = i.members.iter();
+                let p = all.find_map(|m| {
+                    let p = raw.iter().find(|p| p.pid == m.0)?;
+                    (known::lookup(&p.command)?.1 == i.kind).then_some(p)
+                })?;
+                Some(Fetch {
+                    pid: p.pid,
+                    start: p.start,
+                    command: p.command.clone(),
+                    kind: i.kind,
+                    folder: p.folder.clone()?,
+                    by: i.by.clone(),
+                    family: i.members.iter().map(|m| m.0).collect(),
+                })
+            })
+            .collect();
+        (items, fetches)
+    }
+
+    /// Whether this very process is still there.
+    pub fn lives(&self, pid: u32, start: u64) -> bool {
+        let p = self.system.process(Pid::from_u32(pid));
+        p.is_some_and(|p| p.start_time() == start)
     }
 
     fn raw(&self) -> Vec<Raw> {
@@ -988,5 +1093,49 @@ mod tests {
             .start_time();
         assert_eq!(stop(&[(child.id(), start)], false), 1);
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_download_seen_twice_is_shown_once() {
+        let seen = Job {
+            id: "1-1".into(),
+            command: vec!["npm".into(), "install".into()],
+            folder: "/code/shop".into(),
+            started: 1000,
+            ended: Some(1060),
+            watched: true,
+            ..Job::default()
+        };
+        let told = Job {
+            id: "0-1".into(),
+            ended: Some(1055),
+            exit: Some(0),
+            watched: false,
+            ..seen.clone()
+        };
+        let keys = |jobs: &[Job], now| -> Vec<String> {
+            fold(&[], jobs, now).into_iter().map(|i| i.key).collect()
+        };
+        assert_eq!(keys(&[seen.clone(), told.clone()], 1100), ["0-1"]);
+        let other = Job {
+            command: vec!["npm".into(), "install".into(), "left".into()],
+            ..told.clone()
+        };
+        assert_eq!(keys(&[seen.clone(), other], 1100).len(), 2);
+        let run = Job {
+            id: "123-7".into(),
+            ended: None,
+            ..told.clone()
+        };
+        assert_eq!(keys(&[seen.clone(), run], 1100), ["1-1"]);
+        let earlier = Job {
+            started: 100,
+            ended: Some(200),
+            ..told
+        };
+        assert_eq!(keys(&[seen.clone(), earlier], 1100).len(), 2);
+        // Nobody was there to see it, so it stays longer.
+        assert_eq!(keys(std::slice::from_ref(&seen), 1060 + 80_000), ["1-1"]);
+        assert!(keys(&[seen], 1060 + 90_000).is_empty());
     }
 }

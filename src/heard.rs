@@ -164,7 +164,7 @@ fn bare(words: &[String]) -> &[String] {
 }
 
 /// Whether it leaves something behind that the user may look for later.
-fn keeps(command: &[String], kind: Kind, into: Option<&str>) -> bool {
+pub fn keeps(command: &[String], kind: Kind, into: Option<&str>) -> bool {
     let asks = |a: &String| matches!(a.as_str(), "--help" | "--version" | "--dry-run");
     if !matches!(kind, Kind::Download | Kind::Install) || command.iter().any(asks) {
         return false;
@@ -274,15 +274,30 @@ fn find(line: &str, after: &Path, code: i32, reset: bool) -> Option<Found> {
 }
 
 /// The command without what may be a password.
-fn hidden(command: Vec<String>) -> Vec<String> {
+pub fn hidden(command: Vec<String>) -> Vec<String> {
     let mut hide = false;
     let secret = ["-H", "--header", "-u", "--user", "--password", "--token"];
     let one = |a: String| {
-        let out = if hide { "…".into() } else { a.clone() };
+        let named = a.split_once('=').filter(|p| secret.contains(&p.0));
+        let out = match (named, a.split_once("://")) {
+            _ if hide => "…".into(),
+            (Some((name, _)), _) => format!("{name}=…"),
+            // An address can hold a name and a password before its host.
+            (_, Some((how, rest))) => match rest.split_once('@') {
+                Some((who, host)) if !who.contains('/') => format!("{how}://…@{host}"),
+                _ => a.clone(),
+            },
+            _ => a.clone(),
+        };
         hide = secret.contains(&a.as_str());
         out
     };
     command.into_iter().map(one).collect()
+}
+
+/// Whether this record was made here.
+pub fn is_from(j: &Job) -> bool {
+    j.id.starts_with("0-")
 }
 
 /// Turns what the tool says into a record. Only downloads and installs that really ran get one.
@@ -660,5 +675,20 @@ mod tests {
         assert_eq!(changed(empty, None).unwrap(), json!({}));
         assert!(changed(json!([]), Some(path)).is_err());
         assert!(changed(json!({"hooks": 3}), Some(path)).is_err());
+    }
+
+    #[test]
+    fn passwords_are_left_out() {
+        let of = |s: &str| hidden(s.split(' ').map(String::from).collect()).join(" ");
+        assert_eq!(of("curl -H A:b -O x"), "curl -H … -O x");
+        assert_eq!(of("curl --user=me:key -O x"), "curl --user=… -O x");
+        assert_eq!(
+            of("git clone https://key@x.org/a"),
+            "git clone https://…@x.org/a"
+        );
+        assert_eq!(
+            of("curl -O https://x.org/@me/a"),
+            "curl -O https://x.org/@me/a"
+        );
     }
 }

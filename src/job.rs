@@ -1,19 +1,25 @@
 //! The record that `termi run` keeps for each job, and that the screen reads.
 
-use crate::{config::state_dir, forms::Progress, landed::Place, plans, question, signs::Signs};
+use crate::{
+    config::state_dir,
+    forms::Progress,
+    landed::{Place, Wrote},
+    plans, question,
+    signs::Signs,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs, io,
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Lines of output kept for the log view.
 pub const TAIL: usize = 80;
-const KEEP_FOR: u64 = 24 * 60 * 60;
+pub const KEEP_FOR: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,6 +58,10 @@ pub struct Job {
     pub signs: Signs,
     /// It was one of several commands in a line, so only the time of all of them is known.
     pub within: bool,
+    /// It was seen from outside while termi watched in the background, so nothing says how it went.
+    pub watched: bool,
+    /// Files it had open for writing then. Where they are now is still to be found.
+    pub wrote: Vec<Wrote>,
 }
 
 pub fn now() -> u64 {
@@ -78,6 +88,20 @@ pub fn make_dir() -> io::Result<()> {
         .create(dir())
 }
 
+/// Writes a file that only its owner may read, because output can hold secrets. A reader never sees
+/// half of it.
+pub fn write(path: &Path, text: &[u8]) -> io::Result<()> {
+    let next = path.with_extension("new");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&next)?;
+    file.write_all(text)?;
+    fs::rename(next, path)
+}
+
 impl Job {
     fn path(&self) -> PathBuf {
         dir().join(format!("{}.json", self.id))
@@ -88,19 +112,16 @@ impl Job {
         self.listens && !self.secret && (self.typing || !self.choices.is_empty())
     }
 
-    /// Writes the record so that a reader never sees half of it.
     pub fn save(&self) -> io::Result<()> {
         make_dir()?;
-        let next = self.path().with_extension("new");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            // Output can hold secrets, so only the owner may read it.
-            .mode(0o600)
-            .open(&next)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        fs::rename(next, self.path())
+        write(&self.path(), &serde_json::to_vec(self)?)
+    }
+
+    pub fn remove(&self) {
+        let safe = !self.id.is_empty() && self.id.chars().all(|c| c.is_ascii_digit() || c == '-');
+        if safe {
+            let _ = fs::remove_file(self.path());
+        }
     }
 
     /// The port it could not get, as it said itself or as its command names it.
@@ -168,12 +189,11 @@ pub fn tidy() {
         let wanted = timed && *later < plans::PAST && *same < 4 * plans::PAST;
         *later += usize::from(timed);
         *same += usize::from(timed);
-        let safe = !job.id.is_empty() && job.id.chars().all(|c| c.is_ascii_digit() || c == '-');
         let last = job.ended.unwrap_or(job.last_output);
         // A record without an end belongs to a job still running, or to one cut short.
         let over = job.ended.is_some() || !alive(job.watcher);
-        if safe && over && !wanted && now().saturating_sub(last) > KEEP_FOR {
-            let _ = fs::remove_file(job.path());
+        if over && !wanted && now().saturating_sub(last) > KEEP_FOR {
+            job.remove();
         }
     }
     question::tidy();

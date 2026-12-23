@@ -21,3 +21,4 @@ pub mod settings;
 pub mod signs;
 pub mod theme;
 pub mod view;
+pub mod watch;
