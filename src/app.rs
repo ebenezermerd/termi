@@ -13,6 +13,7 @@ use crate::{
     question::{self, Answer, Reply},
     theme::Theme,
     view::{self, State},
+    watch,
 };
 use crossterm::{
     event::{
@@ -48,10 +49,15 @@ mod preview;
 pub use preview::preview;
 
 const FRAME: Duration = Duration::from_millis(110);
-const HISTORY: usize = 240;
+pub const HISTORY: usize = 240;
 const CARD_W: u16 = 31;
 const CARD_H: u16 = 17;
 const GAP: u16 = 1;
+
+/// How high a bar of CPU use is. The cube root keeps light work visible next to heavy work.
+pub fn level(cpu: f32) -> f32 {
+    (cpu / 100.0).clamp(0.0, 1.0).cbrt()
+}
 
 #[derive(Clone, PartialEq, Debug)]
 enum Do {
@@ -102,6 +108,8 @@ pub struct App {
     problem: Option<String>,
     items: Vec<Item>,
     history: HashMap<String, VecDeque<f32>>,
+    /// What was seen in the background before this screen was opened.
+    before: HashMap<String, Vec<f32>>,
     ready: bool,
     selected: Option<String>,
     focus: bool,
@@ -149,6 +157,7 @@ impl App {
             problem,
             items: Vec::new(),
             history: HashMap::new(),
+            before: HashMap::new(),
             ready: false,
             selected: None,
             focus: false,
@@ -205,9 +214,15 @@ impl App {
     pub fn update(&mut self, mut items: Vec<Item>) {
         items.retain(|i| i.wanted(&self.config.show));
         for i in &items {
+            if !self.history.contains_key(&i.key) {
+                if let Some(before) = self.before.remove(&i.key) {
+                    // Its first reading here says nothing yet, because CPU use needs two.
+                    self.history.insert(i.key.clone(), before.into());
+                    continue;
+                }
+            }
             let h = self.history.entry(i.key.clone()).or_default();
-            // The cube root keeps light work visible next to heavy work.
-            h.push_back((i.cpu / 100.0).clamp(0.0, 1.0).cbrt());
+            h.push_back(level(i.cpu));
             if h.len() > HISTORY {
                 h.pop_front();
             }
@@ -1090,10 +1105,9 @@ impl App {
         let what = match view::places(i).first().filter(|_| over) {
             Some(p) => {
                 let w = (inner.width as usize).saturating_sub(side.len() + 10);
-                format!(
-                    "Saved in {}",
-                    cut_start(&view::tidy_path(view::place(p)), w)
-                )
+                let seen = i.job.as_ref().is_some_and(|j| j.watched);
+                let word = if seen { "Wrote to" } else { "Saved in" };
+                format!("{word} {}", cut_start(&view::tidy_path(view::place(p)), w))
             }
             None if i.by == "Not known" => i.kind.words().to_string(),
             None => what,
@@ -1532,12 +1546,15 @@ fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut checked = Instant::now();
     app.docker = Watcher::start();
     app.welcome = first_time();
+    app.before = watch::before(job::now());
+    job::tidy();
     if app.config.start == Start::Board && !app.config.board.tiles.is_empty() {
         app.show_board();
     }
     let found = watch_processes(app.docker.clone());
+    let opened = Instant::now();
     let mut seen = true;
-    let mut last = Instant::now();
+    let mut last = opened;
     let mut dirty = true;
     while !app.quit {
         if dirty {
@@ -1573,6 +1590,10 @@ fn watch(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         }
         while let Ok(items) = found.try_recv() {
             app.update(items);
+            if opened.elapsed() > Duration::from_secs(10) {
+                // It ends where the screen began, so it is of no use to what shows up later.
+                app.before.clear();
+            }
             dirty = true;
         }
         if checked.elapsed() > Duration::from_secs(1) {
@@ -1625,6 +1646,18 @@ mod tests {
                 .collect(),
         );
         a
+    }
+
+    #[test]
+    fn a_new_screen_goes_on_from_what_was_seen_before() {
+        let mut a = App::new(Ok(Config::default()));
+        a.before.insert("k".into(), vec![0.5; 3]);
+        let mut i = item(None);
+        (i.key, i.cpu) = ("k".into(), 100.0);
+        a.update(vec![i.clone()]);
+        assert_eq!(a.history["k"], [0.5; 3]);
+        a.update(vec![i]);
+        assert_eq!(a.history["k"], [0.5, 0.5, 0.5, 1.0]);
     }
 
     fn text(a: &mut App, w: u16, h: u16) -> String {

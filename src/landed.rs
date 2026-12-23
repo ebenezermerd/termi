@@ -15,7 +15,7 @@ use std::{
 };
 
 /// Smaller files that were only seen being written are rarely what the user is after.
-const WORTH_SHOWING: u64 = 256 * 1024;
+pub const WORTH_SHOWING: u64 = 256 * 1024;
 const MOST: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -174,6 +174,14 @@ fn whole(folder: &Path, p: &Path) -> PathBuf {
 
 type Id = (u64, u64);
 
+/// A file that was open for writing, as the system describes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Wrote {
+    pub path: PathBuf,
+    pub id: Id,
+    pub size: u64,
+}
+
 struct Seen {
     path: PathBuf,
     size: u64,
@@ -197,6 +205,28 @@ impl Trail {
         }
     }
 
+    /// Picks up what somebody else saw. They could not look in the folders themselves.
+    pub fn again(mut self, wrote: &[Wrote]) -> Trail {
+        for w in wrote {
+            let (path, size) = (w.path.clone(), w.size);
+            self.written.insert(w.id, Seen { path, size });
+        }
+        self
+    }
+
+    /// The largest files that were seen, for someone who can look where they are now.
+    pub fn wrote(&self) -> Vec<Wrote> {
+        let one = |(id, s): (&Id, &Seen)| Wrote {
+            path: s.path.clone(),
+            id: *id,
+            size: s.size,
+        };
+        let mut all: Vec<Wrote> = self.written.iter().map(one).collect();
+        all.sort_by_key(|w| std::cmp::Reverse(w.size));
+        all.truncate(100);
+        all
+    }
+
     pub fn read(&mut self, line: &str) {
         if let Some(p) = said(line) {
             let p = PathBuf::from(p);
@@ -209,19 +239,12 @@ impl Trail {
         }
     }
 
-    /// Notes the files that these processes are writing.
+    /// Notes the files that these processes are writing. On a Mac this opens no folder, which
+    /// would make the system ask the user for permission.
     pub fn watch(&mut self, pids: &[u32]) {
-        for path in pids.iter().flat_map(|p| written_by(*p)) {
-            if dull(&path) {
-                continue;
-            }
-            let Ok(m) = fs::metadata(&path) else { continue };
-            if m.is_file() && self.written.len() < 2000 {
-                let seen = Seen {
-                    path,
-                    size: m.len(),
-                };
-                self.written.insert((m.dev(), m.ino()), seen);
+        for Wrote { path, id, size } in pids.iter().flat_map(|p| written_by(*p)) {
+            if !dull(&path) && self.written.len() < 2000 {
+                self.written.insert(id, Seen { path, size });
             }
         }
     }
@@ -349,7 +372,7 @@ fn children(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn written_by(pid: u32) -> Vec<PathBuf> {
+fn written_by(pid: u32) -> Vec<Wrote> {
     use std::{ffi::OsStr, mem::size_of, os::unix::ffi::OsStrExt};
 
     const FILES_WITH_PATHS: i32 = 2;
@@ -409,7 +432,13 @@ fn written_by(pid: u32) -> Vec<PathBuf> {
                 )
             };
             let end = path.iter().position(|b| *b == 0)?;
-            (end > 0).then(|| PathBuf::from(OsStr::from_bytes(&path[..end])))
+            let about = &o.file.vip_vi.vi_stat;
+            let file = about.vst_mode & libc::S_IFMT == libc::S_IFREG;
+            (end > 0 && file).then(|| Wrote {
+                path: PathBuf::from(OsStr::from_bytes(&path[..end])),
+                id: (u64::from(about.vst_dev), about.vst_ino),
+                size: about.vst_size.max(0) as u64,
+            })
         })
         .collect()
 }
@@ -431,7 +460,7 @@ fn children(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn written_by(pid: u32) -> Vec<PathBuf> {
+fn written_by(pid: u32) -> Vec<Wrote> {
     let open = fs::read_dir(format!("/proc/{pid}/fd"));
     open.into_iter()
         .flatten()
@@ -442,7 +471,12 @@ fn written_by(pid: u32) -> Vec<PathBuf> {
             let info = fs::read_to_string(info).ok()?;
             let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
             let flags = u32::from_str_radix(flags.trim(), 8).ok()?;
-            (flags & 3 != 0).then_some(path)
+            let m = fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            (flags & 3 != 0).then(|| Wrote {
+                path,
+                id: (m.dev(), m.ino()),
+                size: m.len(),
+            })
         })
         .collect()
 }
@@ -546,6 +580,25 @@ mod tests {
             "{places:?}"
         );
         drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_seen_from_outside_is_found_again() {
+        let dir = std::env::temp_dir().join(format!("termi-test-seen-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let part = dir.join("big.part");
+        let mut open = fs::File::create(&part).unwrap();
+        std::io::Write::write_all(&mut open, &vec![1; 300_000]).unwrap();
+        let mut trail = Trail::new(&[], Kind::Download, &dir, 0);
+        trail.watch(&[std::process::id()]);
+        let mut wrote = trail.wrote();
+        wrote.retain(|w| w.path == part);
+        assert_eq!((wrote.len(), wrote[0].size), (1, 300_000));
+        fs::rename(&part, dir.join("big.zip")).unwrap();
+        let mut later = Trail::new(&[], Kind::Download, &dir, 0).again(&wrote);
+        assert_eq!(later.places()[0].path, dir.join("big.zip"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

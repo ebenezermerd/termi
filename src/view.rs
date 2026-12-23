@@ -745,6 +745,11 @@ pub fn say(i: &Item, now: u64) -> String {
             took(j.ended.unwrap_or(now)),
             j.exit.unwrap_or(1)
         ),
+        State::Ended if j.watched => format!(
+            "{what} It ran for about {}. termi only saw it from outside, so nothing says how it went.{}",
+            took(j.ended.unwrap_or(now)),
+            wrote(places(i))
+        ),
         State::Ended => format!(
             "{what} It ran together with other commands, which took {} in all. Nothing says how it went by itself.{}",
             took(j.ended.unwrap_or(now)),
@@ -834,6 +839,11 @@ fn saved(all: &[Place]) -> String {
     format!(" It saved {what}, in {folder}.")
 }
 
+/// The same for files that may not be complete.
+fn wrote(all: &[Place]) -> String {
+    saved(all).replacen(" It saved ", " It wrote ", 1)
+}
+
 fn reach(i: &Item) -> String {
     if i.ports.iter().any(|p| p.open) {
         "Other devices on your network can reach it.".into()
@@ -864,8 +874,11 @@ pub fn details(i: &Item, now: u64) -> Vec<(&'static str, String)> {
         return d;
     }
     if let Some(p) = places(i).first() {
-        let over = i.job.as_ref().is_some_and(|j| j.ended.is_some());
-        let word = if over { "Saved in" } else { "Saving to" };
+        let word = match &i.job {
+            Some(j) if j.watched => "Wrote to",
+            Some(j) if j.ended.is_some() => "Saved in",
+            _ => "Saving to",
+        };
         d.push((word, tidy_path(place(p))));
     }
     if !i.ports.is_empty() {
@@ -965,6 +978,14 @@ pub mod tests {
         let i = item(Some(j));
         assert!(say(&i, 200).ends_with("It saved m.gguf, 4.2 GB, in ~/models."));
         assert!(details(&i, 200).contains(&("Saved in", "~/models".into())));
+
+        // Seen from outside, it may be only a part of the file.
+        let mut i = i;
+        i.job
+            .iter_mut()
+            .for_each(|j| (j.exit, j.watched) = (None, true));
+        assert!(say(&i, 200).ends_with("how it went. It wrote m.gguf, 4.2 GB, in ~/models."));
+        assert!(details(&i, 200).contains(&("Wrote to", "~/models".into())));
     }
 
     #[test]
