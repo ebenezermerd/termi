@@ -103,6 +103,23 @@ It adds two entries under `hooks` in the settings of Claude Code, which then tel
 
 A command that Claude Code puts in the background is shown while it runs, but not after. When an install was one of several commands in a line, such as `npm install | tail`, termi says that it ended and not how it went.
 
+### Watching while termi is closed
+
+termi normally looks only while it is open. To let it keep watching, turn this on:
+
+```bash
+termi watch on
+```
+
+Then, when you open termi:
+
+* Downloads and installs that ended while you were away are still there for a day, with the place of their files when termi can tell. This works for any program and any AI tool, up to the latest 20.
+* The drawings already show the last four minutes of each program.
+
+It adds a small background item that your system starts when you log in: a launchd agent on a Mac, a systemd user unit on Linux. A Mac tells you that it was added, and lists it in System Settings under Login Items. `termi watch off` stops it and removes it again.
+
+It looks every five seconds, so something shorter can be missed. It only sees programs from outside, so it says how long a download ran and what it wrote, but not whether it worked. It does not look at containers, and it notes no other commands than downloads and installs. Passwords in a command are left out where termi recognises them.
+
 ### Programs that termi does not know
 
 termi says so and does not guess. Pick a drawing in its card, and termi uses that one for this program from now on. The choice is kept under `[taught]` in the settings file.
@@ -114,13 +131,13 @@ termi says so and does not guess. Pick a drawing in its card, and termi uses tha
 * **Blocked:** it could not start because its port was taken. termi names the program that has it.
 * **Has warnings:** it worked, and it printed warnings.
 * **Forced to stop:** something killed it. The computer does this when memory runs out.
-* **Ended:** it ran together with other commands, and nothing says how it went by itself.
+* **Ended:** nothing says how it went, because it ran together with other commands or was only seen from outside.
 * **Scheduled:** it is not running now and starts by itself later.
 * **Forgotten?:** it has run for three days or more and has hardly used the processor.
 
 When a command started with `termi run` asks something, you can answer it from termi. Answers are typed into the command for you. termi never takes passwords or codes: those stay in the command's own window.
 
-Nothing leaves your computer. Records of jobs hold their recent output, stay in `~/.local/state/termi`, can be read only by you, and are removed after a day, the next time you use `termi run`.
+Nothing leaves your computer. Records of jobs hold their recent output, stay in `~/.local/state/termi`, can be read only by you, and are removed after a day, the next time you open termi or use `termi run`.
 
 ## Settings
 

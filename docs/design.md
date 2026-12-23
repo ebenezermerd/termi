@@ -78,6 +78,14 @@ termi asks first and names what will stop. The user can turn that question off f
 
 termi listens to the hooks of Claude Code that run after a command, and asks for them to run in the background. It does not wrap the commands of an AI tool in `termi run`: that would change what the user is asked to allow. The line is taken apart to find the download or install in it, and a line that needs a real shell to be understood is left alone. A result is only shown when the result of the whole line proves it.
 
+## Watching in the background
+
+A loop that the system starts at login looks at the running programs every five seconds. It keeps how busy each one was, without names or commands, and a record of each download and install that ended. It takes about one percent of one core.
+
+It is not started by a terminal, so a Mac would ask the user before it may open their folders. It therefore opens none. It notes which files a program was writing, as the system describes them, and the screen finds out later where they are now. How a program ended is only told to the one that started it, so these records say "Ended" and never "Done". When Claude Code or `termi run` noted the same command, theirs is shown.
+
+The loop ends when termi is removed, and starts again as the new one when termi is replaced. Containers are left out, because asking Docker all day would keep it from resting.
+
 ## Order of work
 
 1. The terminal screen with real processes, `termi run`, and the core drawings (done).
@@ -85,4 +93,4 @@ termi listens to the hooks of Claude Code that run after a command, and asks for
 3. The remaining drawings and states, families of processes, and the star map for hundreds of processes (done).
 4. A board of your own, and the Mac app for settings (done).
 5. Remembering what Claude Code downloads and installs, as a choice that is off at first (done). Other AI tools.
-6. Watching in the background, so that there is history from before termi was opened, also as a choice.
+6. Watching in the background, so that there is history from before termi was opened, also as a choice that is off at first (done).
