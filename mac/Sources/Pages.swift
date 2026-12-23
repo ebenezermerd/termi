@@ -191,7 +191,7 @@ struct Processes: View {
         ) { settings.set("show", "docker", to: $0) }
         Switch(
             name: "Finished and failed",
-            about: "Keep finished ones for half an hour and failed ones for two hours.",
+            about: "Keep finished ones for half an hour, failed ones for two hours, and those that ended while termi was closed for a day.",
             value: settings.on("show", "ended")
         ) { settings.set("show", "ended", to: $0) }
         Switch(
@@ -231,5 +231,10 @@ struct Control: View {
             about: "Shows where its downloads and installs went after they end. Adds two entries to the settings of Claude Code. Its commands stay as they are.",
             value: settings.follows
         ) { settings.follow($0) }
+        Switch(
+            name: "Keep watching while termi is closed",
+            about: "Shows downloads and installs that ended while you were away, and the last minutes of each program. Adds a small background item that starts when you log in.",
+            value: settings.watches
+        ) { settings.watch($0) }
     }
 }

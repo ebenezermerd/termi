@@ -39,6 +39,7 @@ final class Settings: ObservableObject {
     @Published private(set) var programs: [Program: [Form]] = [:]
     @Published private(set) var file = ""
     @Published private(set) var follows = false
+    @Published private(set) var watches = false
     @Published var problem: String?
     @Published private(set) var broken = false
 
@@ -92,6 +93,13 @@ final class Settings: ObservableObject {
         problem = nil
         follows = on
         change(["follow", "claude", on ? "on" : "off"])
+    }
+
+    /// This one is a small program that the system starts at login.
+    func watch(_ on: Bool) {
+        problem = nil
+        watches = on
+        change(["watch", on ? "on" : "off"])
     }
 
     private func change(_ words: [String]) {
@@ -151,6 +159,7 @@ final class Settings: ObservableObject {
         values = all["values"] as? [String: Any] ?? [:]
         file = all["file"] as? String ?? ""
         follows = all["follows"] as? Bool ?? false
+        watches = all["watches"] as? Bool ?? false
         kinds = (all["kinds"] as? [[String: Any]] ?? []).map {
             Kind(key: $0["key"] as? String ?? "", name: $0["name"] as? String ?? "",
                  forms: Settings.forms($0))
