@@ -245,13 +245,18 @@ fn base(s: &str) -> String {
         .map_or_else(|| s.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Some programs replace their arguments with one title, such as `npm run dev`.
+/// Some programs replace their arguments with one title, such as `npm run dev`. A Mac then lists
+/// their environment as further arguments, which can hold secrets and is no part of the command.
 pub fn split(command: &[String]) -> Vec<String> {
+    let setting = |a: &String| {
+        a.split_once('=')
+            .is_some_and(|(n, _)| !n.is_empty() && !n.starts_with('-') && !n.contains([' ', '/']))
+    };
     match command {
         [one, rest @ ..]
             if one.contains(' ')
                 && !one.starts_with('/')
-                && rest.iter().all(|r| r.trim().is_empty()) =>
+                && rest.iter().all(|r| r.trim().is_empty() || setting(r)) =>
         {
             one.split_whitespace().map(String::from).collect()
         }
@@ -442,5 +447,14 @@ mod tests {
     fn a_title_in_one_argument_is_split() {
         let one = vec!["npm run dev".to_string(), String::new()];
         assert_eq!(split(&one), words("npm run dev"));
+    }
+
+    #[test]
+    fn a_title_is_read_without_the_environment() {
+        let of = |all: &[&str]| split(&all.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let npm = ["npm install left  ", "", "SECRET=a b", "npm_config_x=1"];
+        assert_eq!(of(&npm), ["npm", "install", "left"]);
+        assert_eq!(of(&["make", "CC=gcc"]), ["make", "CC=gcc"]);
+        assert_eq!(of(&["my tool", "file"]), ["my tool", "file"]);
     }
 }
