@@ -8,6 +8,7 @@ use crate::{
     job,
     known::Kind,
     landed::Place,
+    output::Outputs,
     plans,
     procs::{self, Item, Scanner},
     question::{self, Answer, Reply},
@@ -1495,9 +1496,12 @@ fn watch_processes(docker: Watcher) -> Receiver<Vec<Item>> {
     thread::spawn(move || {
         let plans = plans::Watcher::start();
         let mut scanner = Scanner::default();
+        let mut outputs = Outputs::default();
         let mut wait = Duration::from_millis(250);
         loop {
             let mut items = scanner.scan();
+            scanner.find_watched(&mut items);
+            outputs.read(&mut items);
             procs::add_containers(&mut items, docker.found(), job::now());
             procs::add_plans(&mut items, plans.found(), job::now());
             if tx.send(items).is_err() {

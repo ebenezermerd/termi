@@ -25,7 +25,19 @@ A terminal can run a dozen things at once and show them only as text. Servers ge
 
 Containers are the exception. Docker keeps their output and health, so termi reads both from Docker's local socket. It does not use the `docker` command.
 
-An operating system does not let one program read the past output of another. That is why progress is only shown for jobs started with `termi run`.
+An operating system does not let one program read the past output of another. That is why progress needs `termi run`, or output that goes to a file.
+
+## Output that goes to a file
+
+The system says which files a program has open, and under which number. When its messages (number 2) go to a file, termi reads what is added to that file. Claude Code does this for each command it runs, so its progress is known without starting it in another way and without changing what the user allows.
+
+* A file that is older than the program holds words of others, so reading begins at its end.
+* What a new file held at the first look may be the end of the command before. It is shown under Log, and its numbers are not used.
+* A file with two writers is left alone, also after one of them has ended.
+* A file with only the normal output (number 1) is never read. It may be a picture or a copy of a database.
+* When only the messages are there, they are used once they say how far it is.
+* Nothing that is read this way is stored.
+* Only the screen reads these files. The Mac app and the watching in the background do not, because a Mac would ask the user first.
 
 ## Approaches considered
 

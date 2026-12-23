@@ -1,11 +1,11 @@
 //! `termi run`: starts a command, passes everything through and records how it goes.
 
 use crate::{
-    job::{self, Job, TAIL},
+    job::{self, Job},
     known::{self, Kind},
     landed::{self, Trail},
     notify, procs,
-    progress::{self, Lines, Output},
+    progress::{Lines, Output},
     question::{self, Answer, Question, Reply},
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -153,16 +153,12 @@ impl Recorder {
             }
             self.read(&text, !redraw);
             if !redraw {
-                self.job.lines += 1;
-                self.job.tail.push(text);
-                if self.job.tail.len() > TAIL {
-                    self.job.tail.remove(0);
-                }
+                self.job.print(text);
             }
         }
         let partial = self.lines[stream].partial();
         if !self.filled {
-            self.progress(&partial);
+            self.job.progress(&partial);
         }
         self.ask(None);
         self.job.last_output = job::now();
@@ -175,7 +171,7 @@ impl Recorder {
         if self.filled {
             return;
         }
-        self.progress(text);
+        self.job.progress(text);
         self.job.signs.read(text, settled);
         if let Some(t) = &mut self.trail {
             t.read(text);
@@ -185,18 +181,6 @@ impl Recorder {
     fn fills(&self) -> bool {
         let screen = self.screen.as_ref().map(|s| s.screen());
         screen.is_some_and(|s| s.alternate_screen())
-    }
-
-    fn progress(&mut self, text: &str) {
-        if let Some(p) = progress::read(text) {
-            let p = progress::merge(self.job.progress.take(), p);
-            let share = p.share();
-            // Going backwards means that a new part began.
-            if self.job.first.is_none_or(|(_, q)| share < q) {
-                self.job.first = Some((job::now(), share));
-            }
-            self.job.progress = Some(p);
-        }
     }
 
     fn on_screen(&mut self, act: impl FnOnce(&mut vt100::Parser)) {

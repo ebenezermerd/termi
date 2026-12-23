@@ -4,7 +4,7 @@ use crate::{
     config::state_dir,
     forms::Progress,
     landed::{Place, Wrote},
-    plans, question,
+    plans, progress, question,
     signs::Signs,
 };
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,8 @@ pub struct Job {
     pub watched: bool,
     /// Files it had open for writing then. Where they are now is still to be found.
     pub wrote: Vec<Wrote>,
+    /// The start of its output was not seen.
+    pub late: bool,
 }
 
 pub fn now() -> u64 {
@@ -121,6 +123,28 @@ impl Job {
         let safe = !self.id.is_empty() && self.id.chars().all(|c| c.is_ascii_digit() || c == '-');
         if safe {
             let _ = fs::remove_file(self.path());
+        }
+    }
+
+    /// Learns how far it is.
+    pub fn progress(&mut self, text: &str) {
+        if let Some(p) = progress::read(text) {
+            let p = progress::merge(self.progress.take(), p);
+            let share = p.share();
+            // Going backwards means that a new part began.
+            if self.first.is_none_or(|(_, q)| share < q) {
+                self.first = Some((now(), share));
+            }
+            self.progress = Some(p);
+        }
+    }
+
+    /// Keeps a finished line for the log.
+    pub fn print(&mut self, text: String) {
+        self.lines += 1;
+        self.tail.push(text);
+        if self.tail.len() > TAIL {
+            self.tail.remove(0);
         }
     }
 

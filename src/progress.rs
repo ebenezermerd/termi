@@ -20,6 +20,12 @@ static COUNT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?:^|[\s:(\[|])(\d[\d,]{0,11})\s?(?:/|\sof\s)\s?(\d[\d,]{0,11})(?:\s+([A-Za-z]{3,14}))?(?:$|[\s:;,.)\]|])",
     )
 });
+/// Percent and size of all, of what came and of what was sent, two speeds, three times, a speed.
+static CURL: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"^\s*(\d{1,3})\s+([\d.]+[kMGTP]?)\s+\d{1,3}\s+([\d.]+[kMGTP]?)\s+\d{1,3}\s+[\d.]+[kMGTP]?\s+[\d.]+[kMGTP]?\s+[\d.]+[kMGTP]?(?:\s+[-\d]\S*[:d]\S*){3}\s+[\d.]+[kMGTP]?\s*$",
+    )
+});
 static PERCENT: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s?%"));
 static ASKS: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -44,8 +50,31 @@ fn bytes(n: &str, unit: &str) -> Option<f64> {
     Some(num(n)? * step.powi(power))
 }
 
+/// A row of the table that curl prints. Without a known total it says nothing about progress.
+fn curl(row: &regex::Captures) -> Option<Progress> {
+    let size = |s: &str| {
+        let (n, power) = match s.char_indices().last()? {
+            (at, c) if c.is_ascii_alphabetic() => (&s[..at], " kMGTP".find(c)? as i32),
+            _ => (s, 0),
+        };
+        Some(n.parse::<f64>().ok()? * 1024f64.powi(power))
+    };
+    let total = size(&row[2]).filter(|t| *t > 0.0)?;
+    Some(match size(&row[3])? {
+        // What is sent has a column of its own.
+        0.0 => Progress::Percent(num(&row[1])?),
+        done => Progress::Bytes {
+            done: done.min(total),
+            total,
+        },
+    })
+}
+
 /// Finds progress in one line of output.
 pub fn read(line: &str) -> Option<Progress> {
+    if let Some(c) = CURL.captures(line) {
+        return curl(&c);
+    }
     if let Some(c) = STEP.captures(line) {
         let (now, total) = (c[1].parse().ok()?, c[2].parse().ok()?);
         if (1..=total).contains(&now) && total <= 12 {
@@ -231,6 +260,19 @@ mod tests {
                 total: 4.2e9
             })
         );
+    }
+
+    #[test]
+    fn reads_the_table_of_curl() {
+        let row = " 62 11.4M   62 7347k    0     0  2046k      0  0:00:05  0:00:03  0:00:02 2046k";
+        let total = 11.4 * 1024.0 * 1024.0;
+        let done = 7347.0 * 1024.0;
+        assert_eq!(read(row), Some(Progress::Bytes { done, total }));
+        let row = "100 12000    0     0  100 12000      0  9000  0:00:01 --:--:--  0:00:01  9000";
+        assert_eq!(read(row), Some(Progress::Percent(100.0)));
+        let unknown =
+            "  0     0    0 7347k    0     0  2046k      0 --:--:--  0:00:03 --:--:-- 2046k";
+        assert_eq!(read(unknown), None);
     }
 
     #[test]

@@ -724,7 +724,6 @@ impl Scanner {
             }
         }
         self.follow_downloads(&mut items);
-        self.find_watched(&mut items);
         name_rivals(&mut items);
         items.extend(system_parts(&raw, &items));
         items
@@ -749,7 +748,8 @@ impl Scanner {
     }
 
     /// What was only seen in the background left notes. The files are looked for here, once.
-    fn find_watched(&mut self, items: &mut [Item]) {
+    /// Only the screen does this. The Mac app would have to ask the user for permission.
+    pub fn find_watched(&mut self, items: &mut [Item]) {
         let end = |i: &Item| i.job.as_ref().and_then(|j| j.ended);
         self.found
             .retain(|k, _| items.iter().any(|i| i.key == k.0 && end(i) == k.1));

@@ -24,7 +24,7 @@ Open the screen:
 termi
 ```
 
-Everything you have running is already there. To also see how far a job has got, start it with `termi run`:
+Everything you have running is already there. What Claude Code runs often shows how far it is as well. To see that for a job of your own, start it with `termi run`:
 
 ```bash
 termi run npm install
@@ -52,15 +52,16 @@ The command behaves as it always does. termi passes its output, your typing and 
 
 * **Started with `termi run`:** output, progress, questions, errors and how long it took.
 * **Where files went:** a download or a script started with `termi run` says what it saved and where, even when the command itself does not. For downloads that were already running, termi shows the folder they write to.
+* **Output that goes to a file:** progress, the latest lines and what they say, for programs that already run. Claude Code saves what its commands print, and so does `command > file 2>&1`. termi reads the file and changes nothing. Many programs print no progress when their output goes to a file, and then there is none to show.
 * **Already running:** CPU, memory, folder, ports, who started it and for how long.
 * **Docker containers:** CPU, memory, ports, health, output, and whether one keeps restarting. Tested with OrbStack. Docker Desktop, Colima and Podman offer the same socket and should work too.
 
 
-Outside containers, no program can read what another one printed earlier, so progress needs `termi run`. When a job gives no total, the drawing says so and does not guess.
+When output goes only to another window or to another program, as in `npm test | tail`, nobody else can read it. Then progress needs `termi run`. The same is true for helpers that hold back what a command prints until it is done, such as rtk. When two programs write to one file, termi shows neither, because it cannot tell whose words they are. When a job gives no total, the drawing says so and does not guess.
 
 ### Drawings that follow what a job says
 
-With `termi run`, some jobs get a drawing of their own:
+When termi can read the output, some jobs get a drawing of their own:
 
 * **Columns** for parts that move side by side, such as the layers of a Docker image.
 * **Ridges** for a number that should rise or fall, such as the loss of a model in training.

@@ -187,6 +187,44 @@ struct Seen {
     size: u64,
 }
 
+/// A file that a process has open for writing.
+struct Open {
+    /// The number the process knows it by. Its normal output is 1 and its messages are 2.
+    number: i32,
+    file: Wrote,
+    /// When it was made and last changed.
+    made: Option<u64>,
+    changed: u64,
+}
+
+/// A file that takes what a program prints.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub file: Wrote,
+    pub made: Option<u64>,
+    pub changed: u64,
+    /// Whether all it prints is there, and not only its messages.
+    pub all: bool,
+}
+
+/// Where the output of a process is kept, when it goes to a file and is meant to be read. A file
+/// with only its normal output may as well be a picture or a copy of a database.
+pub fn output(pid: u32) -> Option<Output> {
+    let open = written_by(pid);
+    let of = |n: i32| open.iter().find(|o| o.number == n);
+    let messages = of(2)?;
+    // Other apps keep their files there, and a Mac would ask the user about them.
+    if messages.file.path.starts_with(home().join("Library")) {
+        return None;
+    }
+    Some(Output {
+        file: messages.file.clone(),
+        made: messages.made,
+        changed: messages.changed,
+        all: of(1).is_some_and(|o| o.file.id == messages.file.id),
+    })
+}
+
 /// Collects hints while a command runs.
 pub struct Trail {
     folder: PathBuf,
@@ -242,7 +280,8 @@ impl Trail {
     /// Notes the files that these processes are writing. On a Mac this opens no folder, which
     /// would make the system ask the user for permission.
     pub fn watch(&mut self, pids: &[u32]) {
-        for Wrote { path, id, size } in pids.iter().flat_map(|p| written_by(*p)) {
+        let open = pids.iter().flat_map(|p| written_by(*p));
+        for Wrote { path, id, size } in open.map(|o| o.file) {
             if !dull(&path) && self.written.len() < 2000 {
                 self.written.insert(id, Seen { path, size });
             }
@@ -372,7 +411,7 @@ fn children(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn written_by(pid: u32) -> Vec<Wrote> {
+fn written_by(pid: u32) -> Vec<Open> {
     use std::{ffi::OsStr, mem::size_of, os::unix::ffi::OsStrExt};
 
     const FILES_WITH_PATHS: i32 = 2;
@@ -380,12 +419,12 @@ fn written_by(pid: u32) -> Vec<Wrote> {
 
     /// `vnode_fdinfowithpath` in the system's headers.
     #[repr(C)]
-    struct Open {
+    struct Info {
         flags: u32,
         rest: [u32; 5],
         file: libc::vnode_info_path,
     }
-    const _: () = assert!(size_of::<Open>() == 1200);
+    const _: () = assert!(size_of::<Info>() == 1200);
 
     let mut open = [libc::proc_fdinfo {
         proc_fd: 0,
@@ -409,8 +448,8 @@ fn written_by(pid: u32) -> Vec<Wrote> {
     files
         .filter_map(|f| {
             // SAFETY: zeros are a valid value for this plain record.
-            let mut o: Open = unsafe { std::mem::zeroed() };
-            let size = size_of::<Open>() as i32;
+            let mut o: Info = unsafe { std::mem::zeroed() };
+            let size = size_of::<Info>() as i32;
             // SAFETY: the record is as long as said.
             let got = unsafe {
                 libc::proc_pidfdinfo(
@@ -434,10 +473,15 @@ fn written_by(pid: u32) -> Vec<Wrote> {
             let end = path.iter().position(|b| *b == 0)?;
             let about = &o.file.vip_vi.vi_stat;
             let file = about.vst_mode & libc::S_IFMT == libc::S_IFREG;
-            (end > 0 && file).then(|| Wrote {
-                path: PathBuf::from(OsStr::from_bytes(&path[..end])),
-                id: (u64::from(about.vst_dev), about.vst_ino),
-                size: about.vst_size.max(0) as u64,
+            (end > 0 && file).then(|| Open {
+                number: f.proc_fd,
+                file: Wrote {
+                    path: PathBuf::from(OsStr::from_bytes(&path[..end])),
+                    id: (u64::from(about.vst_dev), about.vst_ino),
+                    size: about.vst_size.max(0) as u64,
+                },
+                made: u64::try_from(about.vst_birthtime).ok(),
+                changed: about.vst_mtime.max(0) as u64,
             })
         })
         .collect()
@@ -460,7 +504,7 @@ fn children(pid: u32) -> Vec<u32> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn written_by(pid: u32) -> Vec<Wrote> {
+fn written_by(pid: u32) -> Vec<Open> {
     let open = fs::read_dir(format!("/proc/{pid}/fd"));
     open.into_iter()
         .flatten()
@@ -472,10 +516,17 @@ fn written_by(pid: u32) -> Vec<Wrote> {
             let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
             let flags = u32::from_str_radix(flags.trim(), 8).ok()?;
             let m = fs::metadata(&path).ok().filter(|m| m.is_file())?;
-            (flags & 3 != 0).then(|| Wrote {
-                path,
-                id: (m.dev(), m.ino()),
-                size: m.len(),
+            let made = m.created().ok();
+            let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            (flags & 3 != 0).then_some(Open {
+                number: f.file_name().to_str()?.parse().ok()?,
+                file: Wrote {
+                    path,
+                    id: (m.dev(), m.ino()),
+                    size: m.len(),
+                },
+                made: made.map(|t| t.as_secs()),
+                changed: m.mtime().max(0) as u64,
             })
         })
         .collect()

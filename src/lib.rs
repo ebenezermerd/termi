@@ -11,6 +11,7 @@ pub mod known;
 pub mod landed;
 pub mod links;
 pub mod notify;
+pub mod output;
 pub mod plans;
 pub mod procs;
 pub mod progress;
