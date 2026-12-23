@@ -125,6 +125,10 @@ pub fn state(i: &Item, now: u64) -> State {
     } else if !j.signs.screen.is_empty() {
         State::Running
     } else if now.saturating_sub(j.last_output) > QUIET && i.cpu < 1.0 {
+        // Output that was found in a file does not make it less forgotten.
+        if j.watcher == 0 && idle(i, now.saturating_sub(i.start)) {
+            return State::Forgotten;
+        }
         State::Quiet
     } else {
         State::Working
@@ -580,7 +584,7 @@ pub fn caption(i: &Item, form: Form) -> String {
             format!("{} of {}", size(*done), size(*total))
         }
         Some(Progress::Steps { now, total }) => format!("Step {now} of {total}"),
-        None if form == Form::Loop => {
+        None if form == Form::Loop && i.job.as_ref().is_none_or(|j| !j.late) => {
             let n = i.job.as_ref().map_or(0, |j| j.lines);
             format!("{n} lines printed")
         }
